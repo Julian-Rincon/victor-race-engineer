@@ -286,4 +286,4 @@ años de código abierto de referencia en este espacio.
 ---
 
 <!-- julian-rincon-footer -->
-<p align="center"><sub>Hecho por <b>Julián Rincón</b> · <a href="https://julian-rincon.github.io/#p-victor">Portafolio</a> · <a href="https://www.linkedin.com/in/julian-esteban-rinc%C3%B3n-rodr%C3%ADguez-1a05501b7/">LinkedIn</a> · <a href="https://github.com/Julian-Rincon">GitHub</a></sub></p>
+<p align="center"><sub>Hecho por <b>Julián Rincón</b> · <a href="https://julian-rincon.github.io/#p-victor">Portafolio</a> · <a href="https://www.linkedin.com/in/julianrinconr/">LinkedIn</a> · <a href="https://github.com/Julian-Rincon">GitHub</a></sub></p>
