@@ -9,7 +9,7 @@
   español, corriendo 100% nativo en Linux.
 </p>
 
-<p align="center"><a href="https://julian-rincon.github.io/#projects"><img src="https://julian-rincon.github.io/assets/videos/victor_poster.jpg" width="720" alt="▶ Ver el video (~1 min, narrado en inglés con subtítulos)"></a><br><sub>▶ Ver el video (~1 min, narrado en inglés con subtítulos) · <a href="https://julian-rincon.github.io/assets/videos/victor_es.mp4">versión en español con mi voz</a></sub></p>
+<p align="center"><a href="https://julian-rincon.github.io/#projects"><img src="https://julian-rincon.github.io/assets/videos/victor_poster.jpg" width="720" alt="▶ Watch the video (~1 min, English narration and captions)"></a><br><sub>▶ Watch the video (~1 min, English narration and captions)</sub></p>
 
 <p align="center">
   <a href="https://github.com/Julian-Rincon/victor-race-engineer/actions/workflows/ci.yml">
