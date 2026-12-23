@@ -113,7 +113,9 @@ FUEL_LAPS_CRIT   = 1.8
 TYRE_TEMP_WARN   = 95.0
 TYRE_TEMP_CRIT   = 105.0
 TYRE_WEAR_WARN   = 25.0       # % remaining
-DAMAGE_WARN      = 30.0       # damage level that triggers alert (0-100 scale)
+DAMAGE_WARN       = 30.0      # damage level that triggers alert (0-100 scale)
+DAMAGE_BOX        = 60.0      # daño en cualquier parte: a boxes a reparar
+DAMAGE_CENTRE_BOX = 50.0      # daño en el centro (chasis/motor): a boxes
 RIVAL_CLOSE_LAP  = 0.6        # seconds/lap pace drop → rival closing alert
 CONTROLLER_MODE  = True        # True = mando/stick coaching (vs. volante)
 
@@ -939,7 +941,8 @@ _last_session     = -1         # previous session type; used to detect session c
 _car_db: dict[str, dict] = {} # built at startup from AC's ui_car.json files
 
 # Crash & dirty move detection
-_prev_dmg_max     = 0.0        # max damage value from last frame
+_prev_dmg_max     = 0.0        # max damage value from last frame (compat)
+_prev_dmg_parts   = (0.0, 0.0, 0.0, 0.0, 0.0)  # frente, atrás, izq, der, centro
 _prev_position    = -1         # race position last frame (to detect sudden pos loss)
 _pace_drop_lap    = -1         # última vuelta evaluada para "vuelta más lenta"
 _was_off_track    = False      # flanco: solo avisar al SALIR de pista, no mientras sigue afuera
@@ -1177,7 +1180,10 @@ def _ctx() -> str:
     # Damage
     max_dmg = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
     if max_dmg > 5:
-        ctx += f"\nDaño: frente{t.dmg_front:.0f}% tras{t.dmg_rear:.0f}% izq{t.dmg_left:.0f}% der{t.dmg_right:.0f}%"
+        ctx += f"\nDaño: frente{t.dmg_front:.0f}% tras{t.dmg_rear:.0f}% izq{t.dmg_left:.0f}% der{t.dmg_right:.0f}% centro{t.dmg_centre:.0f}%"
+        verdict = _damage_verdict(t)
+        if verdict:
+            ctx += f" ({verdict})"
 
     return ctx
 
@@ -1647,7 +1653,7 @@ def _reset_zone_state():
 
 def _file_worker():
     global _connected, _current, _race_started, _audio_check_done, _pre_race_done, _last_session, \
-           _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_position, \
+           _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
            _session_off_track_count, _session_lockup_count, _session_crash_count, _pace_drop_lap
 
     # Auto-detect source: SHM reader (/tmp/) preferred, bridge (ACEngineer dir) as fallback
@@ -1768,6 +1774,7 @@ def _file_worker():
                             _was_off_track  = False
                             _on_track_since = 0.0
                             _prev_dmg_max   = 0.0
+                            _prev_dmg_parts = (0.0, 0.0, 0.0, 0.0, 0.0)
                             _prev_position  = -1
                             print(f"[Telem] Nueva sesión: {_session_name(new_session)} — estado reiniciado.")
                         _last_session = new_session
@@ -1947,7 +1954,9 @@ def _check_fast_alerts(t: Telemetry, src_name: str):
     bloqueo de frenos dura bien menos de un segundo."""
     global _was_off_track, _on_track_since, _bridge_limitation_warned, \
            _session_off_track_count, _session_lockup_count
-    if t.lap < 1 or t.speed < 2:
+    # Sin corte por vuelta: en la vuelta de salida (lap 0) también se avisa de
+    # salidas de pista y bloqueos. Solo se exige movimiento (fuera del menú).
+    if t.speed < 2:
         return
 
     # El bridge (widget Python dentro de AC, fallback cuando el lector SHM no
@@ -1996,8 +2005,62 @@ def _check_fast_alerts(t: Telemetry, src_name: str):
             _session_lockup_count += 1
 
 
+def _damage_parts(t: Telemetry) -> list[str]:
+    parts = []
+    if t.dmg_front  > 5: parts.append(f"morro {t.dmg_front:.0f}%")
+    if t.dmg_rear   > 5: parts.append(f"difusor {t.dmg_rear:.0f}%")
+    if t.dmg_left   > 5: parts.append(f"izquierda {t.dmg_left:.0f}%")
+    if t.dmg_right  > 5: parts.append(f"derecha {t.dmg_right:.0f}%")
+    if t.dmg_centre > 5: parts.append(f"centro {t.dmg_centre:.0f}%")
+    return parts
+
+
+def _damage_verdict(t: Telemetry) -> str:
+    """¿Sigue el coche para afuera o toca boxes? (escala AC 0-100)"""
+    worst = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
+    if worst >= DAMAGE_BOX or t.dmg_centre >= DAMAGE_CENTRE_BOX:
+        return "Daño grave: entra a boxes a reparar."
+    if worst >= DAMAGE_WARN:
+        return "Puedes seguir con cuidado. Considera boxes si empeora."
+    return ""
+
+
+def _check_damage_alert(t: Telemetry) -> None:
+    """Choque (subida brusca) o daño acumulado, con consejo de boxes.
+
+    Se llama también en vuelta 0 y con el coche parado: antes
+    `_check_proactive_alerts` salía con `t.lap < 1 or t.speed < 2` y un golpe
+    en la vuelta de salida (o quedarse parado tras chocar) no decía nada."""
+    global _prev_dmg_max, _prev_dmg_parts, _crash_idx, _session_crash_count
+    cur = (t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
+    # Si el auto YA venía dañado (p. ej. izquierda 82%) y otro golpe sube el
+    # morro de 28% a 59%, el máximo global no cambia; comparar por pieza para
+    # no tragarse ese segundo impacto.
+    prev = _prev_dmg_parts if _prev_dmg_max > 0 else (0.0, 0.0, 0.0, 0.0, 0.0)
+    max_dmg = max(cur)
+    dmg_spike = max(c - p for c, p in zip(cur, prev))
+    if dmg_spike >= 15.0 and _can_alert("crash_reaction"):
+        parts = _damage_parts(t)
+        tmpl = _CRASH_TEMPLATES[_crash_idx % len(_CRASH_TEMPLATES)]
+        _crash_idx += 1
+        _session_crash_count += 1
+        desc = ', '.join(parts) or 'general'
+        verdict = _damage_verdict(t) or "¿Cómo responde el coche, Julián?"
+        _say(f"{tmpl} {desc}. {verdict}", priority=1)
+        # El mismo golpe no debe repetirse 6 s después como "daño acumulado".
+        with _alert_times_lock:
+            _alert_times["damage"] = time.time()
+    elif max_dmg > DAMAGE_WARN and _can_alert("damage"):
+        parts = _damage_parts(t)
+        if parts:
+            verdict = _damage_verdict(t) or "Siente si el coche cambió de comportamiento."
+            _say(f"Daño acumulado — {', '.join(parts)}. {verdict}", priority=1)
+    _prev_dmg_max = max_dmg
+    _prev_dmg_parts = cur
+
+
 def _check_proactive_alerts():
-    global _prev_dmg_max, _prev_position, _crash_idx, _session_crash_count
+    global _prev_position
     with _lock:
         t    = _current
         laps = list(_lap_history)
@@ -2005,6 +2068,10 @@ def _check_proactive_alerts():
     if not _connected or not _is_timed_session(t.session) or not t.track:
         return
     if t.lap < 1 or t.speed < 2:
+        # En vuelta 0 (salida de pits / tanda nueva) o parado tras un choque
+        # los demás avisos pueden esperar, pero el de daños NO.
+        if _is_live(t):
+            _check_damage_alert(t)
         return
 
     # ── Fuel — rule-based, no LLM ──────────────────────────────────────────────
@@ -2035,29 +2102,8 @@ def _check_proactive_alerts():
         laps_est = f"{t.fuel_laps:.0f}" if t.fuel_laps > 0.5 else "pocas"
         _say(f"Desgaste al límite — {min_wear:.0f}% restante. Considera pit en {laps_est} vueltas.")
 
-    # ── Damage ─ crash spike vs. accumulated ───────────────────────────────────
-    max_dmg   = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
-    dmg_spike = max_dmg - _prev_dmg_max
-    if dmg_spike >= 15.0 and _can_alert("crash_reaction"):
-        parts = []
-        if t.dmg_front  > 5: parts.append(f"morro {t.dmg_front:.0f}%")
-        if t.dmg_rear   > 5: parts.append(f"difusor {t.dmg_rear:.0f}%")
-        if t.dmg_left   > 5: parts.append(f"izquierda {t.dmg_left:.0f}%")
-        if t.dmg_right  > 5: parts.append(f"derecha {t.dmg_right:.0f}%")
-        tmpl = _CRASH_TEMPLATES[_crash_idx % len(_CRASH_TEMPLATES)]
-        _crash_idx += 1
-        _session_crash_count += 1
-        desc = ', '.join(parts) or 'general'
-        _say(f"{tmpl} {desc}. ¿Cómo responde el coche, Julián?", priority=1)
-    elif max_dmg > DAMAGE_WARN and _can_alert("damage"):
-        parts = []
-        if t.dmg_front  > DAMAGE_WARN: parts.append(f"morro {t.dmg_front:.0f}%")
-        if t.dmg_rear   > DAMAGE_WARN: parts.append(f"difusor {t.dmg_rear:.0f}%")
-        if t.dmg_left   > DAMAGE_WARN: parts.append(f"izquierda {t.dmg_left:.0f}%")
-        if t.dmg_right  > DAMAGE_WARN: parts.append(f"derecha {t.dmg_right:.0f}%")
-        if parts:
-            _say(f"Daño acumulado — {', '.join(parts)}. Siente si el coche cambió de comportamiento.", priority=1)
-    _prev_dmg_max = max_dmg
+    # ── Damage ── crash spike vs. accumulated (ver _check_damage_alert) ────────
+    _check_damage_alert(t)
 
     # ── Dirty move — rule-based (race only) ────────────────────────────────────
     if _prev_position > 0 and t.position > 0 and t.session == 2:
@@ -2350,11 +2396,13 @@ def _local_reply(kind: str, t: Telemetry) -> str:
         return (f"Delanteras {t.tyre_fl:.0f} y {t.tyre_fr:.0f} grados, traseras {t.tyre_rl:.0f} y "
                 f"{t.tyre_rr:.0f}. Les queda {wear:.0f} por ciento de vida.")
     if kind == "damage":
-        worst = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right)
+        worst = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
         if worst < 1:
             return "Sin daños, coche limpio."
-        return (f"Daño delante {t.dmg_front:.0f}, detrás {t.dmg_rear:.0f}, izquierda {t.dmg_left:.0f}, "
-                f"derecha {t.dmg_right:.0f} por ciento." + (" Considera boxes." if worst >= 30 else ""))
+        verdict = _damage_verdict(t)
+        base = (f"Daño delante {t.dmg_front:.0f}, detrás {t.dmg_rear:.0f}, izquierda {t.dmg_left:.0f}, "
+                f"derecha {t.dmg_right:.0f}, centro {t.dmg_centre:.0f} por ciento.")
+        return base + (f" {verdict}" if verdict else "")
     if kind == "pit":
         if t.fuel_laps > 0:
             return f"{fuel} Si no hay daño, alarga hasta que queden dos vueltas de margen."

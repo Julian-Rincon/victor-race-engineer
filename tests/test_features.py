@@ -258,3 +258,53 @@ def test_crash_templates_rotate(victor, spoken):
             first_words.append(spoken[-1][1][:20])
         spoken.clear()
     assert len(set(first_words)) >= 2, f"esperaba ≥2 variantes en 4 crashes: {first_words}"
+
+
+def test_crash_en_vuelta_0_avisa_y_dice_si_sigue_o_boxes(victor, spoken):
+    """Regresión: en la vuelta de salida (lap 0) un choque no avisaba nada
+    porque _check_proactive_alerts salía con `t.lap < 1`."""
+    victor._current.lap = 0
+    victor._current.speed = 60.0
+    victor._current.dmg_left = 81.5
+    victor._current.dmg_centre = 81.5
+    victor._prev_dmg_max = 0.0
+    victor._check_proactive_alerts()
+    assert spoken, "en vuelta 0 con daño grave debe avisar"
+    assert "entra a boxes" in spoken[-1][1].lower(), spoken[-1][1]
+
+
+def test_dano_moderado_en_vuelta_0_sugiere_seguir_con_cuidado(victor, spoken):
+    victor._current.lap = 0
+    victor._current.speed = 60.0
+    victor._current.dmg_front = 40.0
+    victor._prev_dmg_max = 0.0
+    victor._check_proactive_alerts()
+    assert spoken and "puedes seguir con cuidado" in spoken[-1][1].lower(), spoken[-1][1]
+
+
+def test_choque_no_repite_el_mismo_dano_como_acumulado(victor, spoken):
+    victor._current.lap = 0
+    victor._current.speed = 60.0
+    victor._current.dmg_left = 81.5
+    victor._current.dmg_centre = 81.5
+    victor._prev_dmg_max = 0.0
+    victor._check_proactive_alerts()
+    assert any("entra a boxes" in x for x in _texts(spoken))
+    spoken.clear()
+    victor._check_proactive_alerts()
+    assert not any("daño acumulado" in x.lower() for x in _texts(spoken)), _texts(spoken)
+
+
+def test_segundo_golpe_en_otra_pieza_avisa_aunque_el_maximo_no_cambie(victor, spoken):
+    victor._current.lap = 0
+    victor._current.speed = 60.0
+    victor._current.dmg_left = 81.5
+    victor._current.dmg_centre = 81.5
+    victor._prev_dmg_max = 0.0
+    victor._check_proactive_alerts()
+    spoken.clear()
+    victor._current.dmg_front = 58.7          # nuevo impacto: máximo global sigue 81.5
+    victor._alert_times.pop("crash_reaction", None)
+    victor._check_proactive_alerts()
+    assert any("morro 59" in x for x in _texts(spoken)), _texts(spoken)
+    assert any("entra a boxes" in x for x in _texts(spoken)), _texts(spoken)

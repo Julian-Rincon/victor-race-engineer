@@ -7,6 +7,11 @@ set -euo pipefail
 ENGINEER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VICTOR_SRC="$ENGINEER_DIR/src/victor"
 NATIVE_DIR="$ENGINEER_DIR/native"
+# Python del proyecto: Fedora 45 trae 3.15 y onnxruntime aún no publica wheels
+# para 3.15; el venv de ~/.local/share/victor-venv usa Python 3.14 con piper y
+# onnxruntime. Se puede forzar con VICTOR_PYTHON=...
+PYTHON="${VICTOR_PYTHON:-$HOME/.local/share/victor-venv/bin/python}"
+[[ -x "$PYTHON" ]] || PYTHON=python3
 PID_FILE="/tmp/ac-engineer.pid"
 SHM_PID_FILE="/tmp/ac-engineer-shm.pid"
 TRAY_PID_FILE="/tmp/ac-engineer-tray.pid"
@@ -81,7 +86,7 @@ case "${1:-tray}" in
       exit 0
     fi
     echo "[Victor] Iniciando bandeja del sistema..."
-    nohup python3 "$VICTOR_SRC/victor_tray.py" \
+    nohup "$PYTHON" "$VICTOR_SRC/victor_tray.py" \
       > "/tmp/ac-engineer-tray.log" 2>&1 &
     echo $! > "$TRAY_PID_FILE"
     echo "[Victor] Tray PID $! — icono en la bandeja del sistema"
@@ -122,7 +127,7 @@ case "${1:-tray}" in
     fi
 
     echo "[Victor] Iniciando AI Race Engineer daemon..."
-    _spawn_detached "$PID_FILE" python3 -u "$VICTOR_SRC/engineer.py" \
+    _spawn_detached "$PID_FILE" "$PYTHON" -u "$VICTOR_SRC/engineer.py" \
       > "/tmp/ac-engineer.log" 2>/tmp/ac-engineer-alsa.log
     echo "[Victor] Daemon PID $(cat "$PID_FILE" 2>/dev/null) — log en /tmp/ac-engineer.log"
     ;;
@@ -173,7 +178,7 @@ case "${1:-tray}" in
     # Prueba real de punta a punta sin AC: keys, LLM, Piper, VAD, STT,
     # comandos de voz -> respuesta, wine/SHM/mic. Pasar --speak / --no-llm.
     shift
-    exec python3 "$(dirname "$(readlink -f "$0")")/tools/victor_doctor.py" "$@"
+    exec "$PYTHON" "$(dirname "$(readlink -f "$0")")/tools/victor_doctor.py" "$@"
     ;;
 
   *)
