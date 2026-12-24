@@ -118,10 +118,16 @@ def _cuantos(n: int, singular: str, plural: str, femenino: bool) -> str:
 
 
 def tiempo(ms: float) -> str:
-    """Tiempo de vuelta sin el minuto y con una décima: «cuarenta y dos seis»."""
+    """Tiempo de vuelta sin el minuto y con una décima: «cuarenta y dos seis».
+    En el minuto justo no quedan segundos que decir: ahí sí se dice el minuto."""
     decimas = int(round(ms / 100.0))
     minutos, resto = divmod(decimas, 600)
     seg, d = divmod(resto, 10)
+    if minutos and not seg:
+        justo = _cuantos(minutos, "minuto", "minutos", False)
+        if not d:
+            return f"{justo} clavado{'s' if minutos > 1 else ''}"
+        return f"{justo} y {_cuantos(d, 'décima', 'décimas', True)}"
     cabeza = f"cero {numero(seg)}" if minutos and seg < 10 else numero(seg)
     return f"{cabeza} {numero(d)}"
 

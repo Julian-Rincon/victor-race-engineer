@@ -28,7 +28,7 @@ def test_numero(n, dicho):
     (153935, "treinta y tres nueve"),
     (59000, "cincuenta y nueve cero"),
     (125300, "cero cinco tres"),              # 2:05.3
-    (119960, "cero cero cero"),               # redondea a 2:00.0
+    (119960, "dos minutos clavados"),       # redondea a 2:00.0: se dice el minuto
 ])
 def test_tiempo(ms, dicho):
     assert radio.tiempo(ms) == dicho
