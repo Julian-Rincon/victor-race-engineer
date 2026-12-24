@@ -1768,6 +1768,23 @@ def _ingerir_lento(p: dict) -> None:
         _reloj_visto = True
 
 
+def _registrar_vuelta(vuelta_previa: int, t: Telemetry, fuel_used: float) -> bool:
+    """Guarda la vuelta recién cerrada y la foto de gaps a los rivales cercanos.
+    `t.lap` son las completadas: ese es el número de la que se acaba de cerrar."""
+    if t.lap != vuelta_previa + 1 or t.last_lap_ms <= 30000:
+        return False
+    _lap_history.append(LapRecord(lap=t.lap, time_ms=t.last_lap_ms,
+                                  fuel_used=fuel_used, pos=t.position))
+    with _gap_snaps_lock:
+        for car in t.cars_data:
+            idx = car.get("idx", -1)
+            if idx >= 0:
+                g = _gap_seconds(t, car)
+                if g < 25.0:
+                    _gap_snapshots[idx].append(g)
+    return True
+
+
 def _file_worker():
     global _connected, _current, _race_started, _pre_race_done, _last_session, \
            _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
@@ -1885,6 +1902,10 @@ def _file_worker():
                             )
                             cur = _current
                             cur_lap = cur.lap
+                            # Dentro del mismo lock: quien vea la vuelta nueva
+                            # ya la encuentra en el historial.
+                            completada = _is_live(cur) and _registrar_vuelta(
+                                prev_lap, cur, max(0.0, prev_fuel - cur.fuel))
                         _corner.update(cur.wx, cur.wz, cur.speed, cur.brake)
                         _key = (cur.track, cur.track_layout)
                         if cur.track and _corner_map.key != _key:
@@ -1916,22 +1937,7 @@ def _file_worker():
                             if fire_proj:
                                 threading.Thread(target=_project_lap_time, daemon=True).start()
 
-                        # Lap completion — update gap snapshots + lap history
-                        if _is_live(cur) and cur_lap > prev_lap > 0 and cur.last_lap_ms > 30000:
-                            fuel_used = max(0.0, prev_fuel - cur.fuel)
-                            with _lock:
-                                _lap_history.append(LapRecord(
-                                    lap=prev_lap, time_ms=cur.last_lap_ms,
-                                    fuel_used=fuel_used, pos=cur.position,
-                                ))
-                            # Snapshot gap to each nearby rival
-                            with _gap_snaps_lock:
-                                for car in cur.cars_data:
-                                    idx = car.get("idx", -1)
-                                    if idx >= 0:
-                                        g = _gap_seconds(cur, car)
-                                        if g < 25.0:    # only track rivals within 25s
-                                            _gap_snapshots[idx].append(g)
+                        if completada:
                             threading.Thread(target=_finalize_zone_lap, daemon=True).start()
 
                         if not _race_started and _is_live(cur) and cur_lap >= 1 and cur.speed > 10:
@@ -2175,12 +2181,38 @@ def _session_briefing(t: Telemetry):
         _say(texto, ttl=60)
 
 
+# ─── Lo que el bucle principal ve pasar (puro, sin estado global) ───────────
+
+@dataclass(frozen=True)
+class _Visto:
+    """Lo que el bucle recuerda entre dos miradas a la telemetría."""
+    vuelta: Optional[int] = None    # vueltas completadas la última vez
+    mejor_ms: float = 0.0           # la mejor de AC antes de cerrar la siguiente
+
+
+def _mejor_valida(*tiempos: float) -> float:
+    """La menor vuelta de verdad; 0 si no hay. AC usa 0 o un número enorme
+    para «todavía ninguna»."""
+    return min((x for x in tiempos if 30_000 < x < 3_600_000), default=0.0)
+
+
+def _paso_carrera(antes: _Visto, t: Telemetry) -> tuple[_Visto, Optional[tuple[int, float, float]]]:
+    """(lo visto ahora, vuelta recién cerrada o None). La vuelta es
+    (número, tiempo, mejor que había antes). Solo cuenta un avance de una:
+    al conectar a media carrera no se anuncia una vuelta vieja."""
+    cerrada = None
+    if antes.vuelta is not None and t.lap == antes.vuelta + 1 and t.last_lap_ms > 30000:
+        cerrada = (t.lap, t.last_lap_ms, antes.mejor_ms)
+    return _Visto(vuelta=t.lap, mejor_ms=t.best_lap_ms), cerrada
+
+
 # ─── Lap announcement ────────────────────────────────────────────────────────────
 
 _prev_best_lap_ms = 0.0
 
 
-def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int):
+def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int,
+                  mejor_previo_ms: float = 0.0):
     """Fin de vuelta sin LLM y solo si hay algo que decir."""
     if time_ms < 30000:
         return
@@ -2194,8 +2226,10 @@ def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int):
     # vuelta al cruzar la meta, así que la vuelta 1 salía siempre "récord".
     if lap_num <= 1:
         _prev_best_lap_ms = 0.0
-    previo = _prev_best_lap_ms
-    _prev_best_lap_ms = time_ms if previo <= 0 else min(previo, time_ms)
+    # La referencia es la mejor de verdad: la de AC antes de este cruce (Victor
+    # puede haber llegado tarde) o la mejor que él haya visto.
+    previo = _mejor_valida(_prev_best_lap_ms, mejor_previo_ms)
+    _prev_best_lap_ms = _mejor_valida(previo, time_ms)
 
     deltas = None
     if len(t.last_splits) == len(t.best_splits) == 3:
@@ -2646,7 +2680,7 @@ def main():
     threading.Thread(target=_audio_worker, daemon=True, name="audio").start()
 
     last_alert_chk  = 0.0
-    last_lap_announced = 0
+    visto = _Visto()
 
     try:
         while True:
@@ -2658,10 +2692,7 @@ def main():
                 pass
 
             with _lock:
-                cur_lap  = _current.lap
-                cur_pos  = _current.position
-                last_ms  = _current.last_lap_ms
-                t        = replace(_current)
+                t = replace(_current)
 
             # Session briefing — fires at start of any timed session (solo en pista)
             # speed < 50: si Victor arranca con el coche ya en pista (reinicio a
@@ -2674,18 +2705,20 @@ def main():
                 threading.Thread(target=_session_briefing, args=(t,), daemon=True).start()
 
             # Lap completion
-            if cur_lap > last_lap_announced and cur_lap > 0:
-                if last_lap_announced > 0 and last_ms > 30000:
-                    with _lock:
-                        recs = list(_lap_history)
-                    rec = next((r for r in reversed(recs) if r.lap == last_lap_announced), None)
-                    fuel = rec.fuel_used if rec else 0.0
-                    threading.Thread(
-                        target=_announce_lap,
-                        args=(last_lap_announced, last_ms, fuel, cur_pos),
-                        daemon=True,
-                    ).start()
-                last_lap_announced = cur_lap
+            cerrada = None
+            if _connected and _is_live(t):
+                visto, cerrada = _paso_carrera(visto, t)
+            if cerrada:
+                vuelta, tiempo_ms, mejor_previo = cerrada
+                with _lock:
+                    recs = list(_lap_history)
+                rec = next((r for r in reversed(recs) if r.lap == vuelta), None)
+                threading.Thread(
+                    target=_announce_lap,
+                    args=(vuelta, tiempo_ms, rec.fuel_used if rec else 0.0, t.position,
+                          mejor_previo),
+                    daemon=True,
+                ).start()
 
             # Race finish detection — fire debrief once
             if (_race_started and not _race_finished and t.session == 2

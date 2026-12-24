@@ -529,3 +529,71 @@ def test_respuesta_larga_acaba_sonando_aunque_no_haya_recta_suficiente(recta, mo
         recta.atender()
         reloj[0] += 30
     assert " ".join(recta.sonado) == "Sí, alcanza. Te sobran dos vueltas."
+
+
+# ─── 3. La vuelta que se anuncia es la que se acaba de cerrar ────────────────
+
+def _correr_vueltas(p, tiempos, sesion=2, desde=0, mejor=0, nivel="entrenador"):
+    """El bucle principal mirando la telemetría vuelta a vuelta, como en pista.
+    Devuelve (vuelta, texto dicho) de cada cruce de meta."""
+    eng = p.eng
+    visto, salida = eng._Visto(), []
+
+    def mirar(**kw):
+        nonlocal visto
+        for k, v in kw.items():
+            setattr(p.t, k, v)
+        visto, cerrada = eng._paso_carrera(visto, eng.replace(p.t))
+        return cerrada
+
+    p.t.session = sesion
+    assert mirar(lap=desde, last_lap_ms=0, best_lap_ms=mejor) is None
+    for n, ms in enumerate(tiempos, start=desde + 1):
+        mejor = min(mejor, ms) if mejor else ms          # AC lo actualiza al cruzar
+        cerrada = mirar(lap=n, last_lap_ms=ms, best_lap_ms=mejor)
+        assert cerrada and cerrada[:2] == (n, ms), cerrada
+        p.spoken.clear()
+        eng._announce_lap(n, ms, 2.7, 4, cerrada[2])
+        salida.append((n, " ".join(p.dicho())))
+        assert mirar() is None                           # una vez por vuelta
+    return salida
+
+
+def test_la_primera_vuelta_se_anuncia_y_no_hay_records_falsos(carrera):
+    dicho = _correr_vueltas(carrera, [140_000, 145_000, 143_000], sesion=1)
+    assert dicho[0] == (1, "Veinte cero.")
+    assert [n for n, _ in dicho] == [1, 2, 3]
+    assert not any(palabra in texto for _, texto in dicho
+                   for palabra in ("Mejor vuelta", "Récord", "rápida")), dicho
+    assert dicho[2][1] == "Veintitrés cero. A tres segundos."
+
+
+def test_record_solo_contra_la_mejor_de_verdad_aunque_victor_llegue_tarde(carrera):
+    # Victor arranca en la vuelta 5 de una clasificación: AC ya tenía 2:20.
+    dicho = _correr_vueltas(carrera, [145_000, 143_000, 139_000], sesion=1, desde=4,
+                            mejor=140_000)
+    assert dicho[0][1] == "Veinticinco cero. A cinco segundos."
+    assert dicho[1][1] == "Veintitrés cero. A tres segundos."
+    assert "Diecinueve cero" in dicho[2][1] and "A " not in dicho[2][1]
+
+
+def test_conectar_a_media_carrera_no_anuncia_una_vuelta_vieja(eng):
+    visto, cerrada = eng._paso_carrera(eng._Visto(), eng.Telemetry(lap=0))
+    visto, cerrada = eng._paso_carrera(visto, eng.Telemetry(lap=6, last_lap_ms=150_000))
+    assert cerrada is None
+
+
+def test_el_mejor_de_ac_cuando_no_hay_ninguno_no_cuenta(eng):
+    assert eng._mejor_valida(0.0, 2_147_483_647.0) == 0.0
+    assert eng._mejor_valida(0.0, 150_000.0, 149_000.0) == 149_000.0
+
+
+def test_el_historial_guarda_la_primera_vuelta_con_su_numero(eng):
+    eng._lap_history.clear()
+    t = eng.Telemetry(lap=1, last_lap_ms=140_000, position=3)
+    assert eng._registrar_vuelta(0, t, 2.7)
+    t2 = eng.Telemetry(lap=2, last_lap_ms=145_000, position=3)
+    assert eng._registrar_vuelta(1, t2, 2.7)
+    assert [(r.lap, r.time_ms) for r in eng._lap_history] == [(1, 140_000), (2, 145_000)]
+    assert not eng._registrar_vuelta(2, t2, 2.7)          # misma vuelta
+    assert not eng._registrar_vuelta(0, eng.Telemetry(lap=7, last_lap_ms=1e5), 2.7)
