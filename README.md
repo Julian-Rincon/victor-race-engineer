@@ -27,9 +27,9 @@ o [Crew Chief V4](https://thecrewchief.org/), pero:
 
 - **Nativo en Linux** — no necesita Windows Speech Recognition ni correr por
   fuera del prefix de Wine/Proton donde vive el juego.
-- **Habla español** de verdad (no un locutor pregrabado con huecos rellenados
-  a la fuerza) — usa un LLM en la nube para redactar cada respuesta en
-  contexto.
+- **Habla español** como por radio: frases cortas, decisión primero y silencio
+  si no hay nada útil. Los avisos y los datos salen de la telemetría sin LLM;
+  el LLM en la nube queda para estrategia, setup y preguntas abiertas.
 - **Escucha y responde preguntas libres**, no solo comandos de una gramática
   fija — "¿cómo van los neumáticos?" y "dame el estado de las gomas"
   funcionan igual.
@@ -45,19 +45,24 @@ por si le sirve a alguien más de la comunidad de sim racing en Linux.
 - **Spotter determinístico** (sin LLM, ~8 µs de CPU por frame; avisa ~0,2–0,3 s
   después del solape por el debounce anti-ruido) — avisa coches al lado,
   "sigue ahí", "despejado", con la misma lógica de zonas que usa CrewChief.
-- **Alertas proactivas** — combustible bajo (aviso <3.5 vueltas, crítico
-  <1.8), temperatura de neumáticos (aviso >95°C, crítico >105°C), desgaste,
-  bandera azul, rival que se acerca, ventana de pit.
-- **Resumen de vuelta** — tiempo, consumo, ¿vuelta rápida personal?, delta
-  contra el mejor tiempo por sectores.
+- **Alertas proactivas** — combustible (si llega, cuánto ahorrar o cuándo
+  parar), gomas por eje o lado y no por grados, desgaste, daños, bloqueos,
+  dos o más puestos perdidos. Lo ya dicho no se repite salvo que empeore, y
+  en pelea solo pasa lo importante.
+- **Fin de vuelta solo si hay algo que decir** — récord, cambio de posición,
+  rival que se acerca o se aleja, pérdida repetida en un sector o ritmo que
+  cae. Si no, un tiempo corto cada `VICTOR_LAP_TIME_EVERY` vueltas (3 por
+  defecto, 0 = nunca); en clasificación y hotlap, tiempo y diferencia siempre.
 - **Estrategia de pits** — cálculo de vueltas de combustible restantes y
   recomendación de cuándo entrar.
 - **Memoria del piloto** — recuerda tu mejor vuelta y tus zonas débiles
   recurrentes por combinación pista+auto entre sesiones, y las menciona en
   el briefing de la siguiente.
 - **Comandos de voz y consultas libres** — "cállate", "repite", "modo gap",
-  o cualquier pregunta abierta sobre la carrera; todo pasa por un LLM con el
-  contexto completo de la telemetría actual.
+  "solo lo importante", "modo entrenador", "dame detalles", o cualquier
+  pregunta sobre la carrera. Contesta lo que se pregunta y nada más; los datos
+  van directos desde la telemetría y las preguntas abiertas pasan por el LLM,
+  que recibe conclusiones ya calculadas y no cifras sueltas.
 - **Wake word** — nada se ejecuta si no empezás diciendo "Victor" primero
   (tolerante a que la transcripción lo escuche mal). Evita que música o
   conversación de fondo dispare respuestas sin que nadie le hable.
@@ -66,7 +71,7 @@ por si le sirve a alguien más de la comunidad de sim racing en Linux.
   (Ollama, opcional), + un backend propio OpenAI-compatible; circuit breaker
   y salto automático al siguiente. Todos tienen capa gratuita.
 - **LLM local sin tocar la VRAM** — Ollama con `num_gpu=0` como último
-  recurso, solo para preguntas abiertas, setup, briefing y debrief (los datos
+  recurso, solo para preguntas abiertas y setup (briefing, debrief y los datos
   concretos van por respuesta determinista: más rápida y exacta). Victor
   levanta `ollama serve` sin GPU si hace falta y lo apaga al salir.
 - **Autocuración de modelos** — si un proveedor retira el modelo configurado
@@ -213,6 +218,17 @@ Una vez corriendo, hablale empezando con **"Victor"**:
 
 > "Victor, ¿cómo vamos de combustible?"
 > "Victor, cállate" / "Victor, repite" / "Victor, modo gap"
+
+### Cuánto habla
+
+| Orden de voz | Nivel (`VICTOR_RADIO_LEVEL`) | Qué oyes |
+|---|---|---|
+| "solo lo importante" / "habla menos" | `importante` | seguridad, combustible, daños y amenazas |
+| "habla normal" / "modo normal" | `normal` (por defecto) | lo anterior más gomas, posición, rivales y récords |
+| "modo entrenador" / "habla más" | `entrenador` | además, pérdidas por sector, proyección de vuelta y salidas de pista |
+
+El spotter y las urgencias suenan en cualquier nivel. "Dame detalles" amplía la
+última respuesta.
 
 Las alertas proactivas (combustible, neumáticos, banderas, spotter) no
 necesitan que le hables — hablan solas cuando corresponde.
