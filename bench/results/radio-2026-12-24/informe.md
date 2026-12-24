@@ -9,18 +9,18 @@ Las respuestas del LLM de la versión anterior son reales: tres salen del log de
 |---|---:|---:|
 | Mensajes | 62 | 17 |
 | Mensajes por vuelta | 6.2 | 1.7 |
-| Palabras en total | 947 | 88 |
-| Palabras por mensaje | 15.3 | 5.2 |
+| Palabras en total | 947 | 90 |
+| Palabras por mensaje | 15.3 | 5.3 |
 | Mensaje más largo (palabras) | 59 | 7 |
-| Segundos hablando | 416.6 | 34.3 |
-| Segundos por vuelta | 41.7 | 3.4 |
+| Segundos hablando | 416.1 | 34.6 |
+| Segundos por vuelta | 41.6 | 3.5 |
 
 ## Transcripción lado a lado
 
 | Vuelta | Antes | Después |
 |---|---|---|
 | Salida | Briefing de pre-carrera. Ajusta el alerón trasero a posición media‑alta (≈70 % del rango) y pon 28 psi delante y 29 psi atrás para mantener el rango óptimo de 75‑95 °C. Con 26 L a 2,7 L/vuelta tienes suficiente combustible y los Hard son el compuesto correcto para la pista seca. | Ojo en Pouhon: ahí sueles perder tiempo. |
-| 1 | ¡Coño! Daño de golpe — morro 26%, difusor 29%, izquierda 30%, derecha 11%. Puedes seguir con cuidado. Considera boxes si empeora.<br>Vuelta 1, 153.935 s, segundo puesto, a 0.5 s del líder. Mantén ritmo constante, frena progresivo y temprano, y protege los neumáticos para la siguiente vuelta. ¡Así se hace, Julián, récord personal y estamos a un paso del podio! | Golpe izquierda. Puedes seguir. |
+| 1 | ¡Coño! Daño de golpe — morro 26%, difusor 29%, izquierda 30%, derecha 11%. Puedes seguir con cuidado. Considera boxes si empeora.<br>Vuelta 1, 153.935 s, segundo puesto, a 0.5 s del líder. Mantén ritmo constante, frena progresivo y temprano, y protege los neumáticos para la siguiente vuelta. ¡Así se hace, Julián, récord personal y estamos a un paso del podio! | Golpe a la izquierda. Puedes seguir. |
 | 2 | Vas 2.3 por detrás de tu mejor vuelta.<br>Vuelta 2, 156.243 s, liderando. Conserva el ritmo, frena progresivo y temprano y mantén la presión de los neumáticos para la próxima vuelta. | Ahorra un cinco por ciento y llegas.<br>Ahora primero. |
 | 3 | Esa vuelta fue 2.3 segundos más lenta que la anterior. Recupera el ritmo.<br>Fuera de pista, vuelve con cuidado.<br>Vas 0.9 por detrás de tu mejor vuelta.<br>[Piloto] ¿cómo voy de combustible?<br>Tienes 18.8 L, suficiente para unas 7 vueltas más al consumo actual de 2.70 L/vuelta. Mantén el ritmo, ahorra un poco en aceleraciones y planifica el box en la ventana de 5‑6 vueltas para no quedarte sin combustible.<br>En Pouhon frena progresivo y temprano, mantén la línea interior y suelta el acelerador suavemente al salir para evitar sobreviraje y ganar los 0.35 s perdidos. | [Piloto] ¿cómo voy de combustible?<br>No alcanza. Ahorra un seis por ciento.<br>Torres se acerca, a nueve décimas. |
 | 4 | Vas 0.3 más rápido que tu mejor vuelta.<br>Vuelta 4, 153.600 s, liderando. ¡Perfecto, Piloto, esa vuelta muestra todo tu potencial, sigue así y el podio es nuestro! | (silencio) |
@@ -38,13 +38,13 @@ El «antes» es el texto literal del log. El «después» es lo que dice el cód
 | # | Antes (log) | Palabras | s | Después | Palabras | s |
 |---|---|---:|---:|---|---:|---:|
 | 1 | ¡Carrera en marcha! | 3 | 1.1 | (silencio) | 0 | 0.0 |
-| 2 | Gomas frías — 57°C. Dale dos vueltas antes de atacar los límites. | 11 | 4.7 | Gomas frías, dos vueltas con calma. | 6 | 2.1 |
-| 3 | ¡Coño! Daño de golpe — morro 26%, difusor 29%, izquierda 30%, derecha 11%. ¿Cómo responde el coche, Julián? | 17 | 8.5 | ¡Uf! Golpe izquierda. Puedes seguir. | 5 | 2.5 |
+| 2 | Gomas frías — 57°C. Dale dos vueltas antes de atacar los límites. | 11 | 4.8 | Gomas frías, dos vueltas con calma. | 6 | 2.2 |
+| 3 | ¡Coño! Daño de golpe — morro 26%, difusor 29%, izquierda 30%, derecha 11%. ¿Cómo responde el coche, Julián? | 17 | 8.5 | ¡Uf! Golpe a la izquierda. Puedes seguir. | 7 | 2.6 |
 | 4 | Vuelta 1, 153.935 s, segundo puesto, a 0.5 s del líder. Mantén ritmo constante, frena progresivo y temprano, y protege los neumáticos para la siguiente vuelta. ¡Así se hace, Julián, récord personal y estamos a un paso del podio! | 39 | 16.3 | (silencio) | 0 | 0.0 |
-| 5 | ¡Fuera de pista, Julián! Cuidado al reincorporarte. | 7 | 3.3 | (silencio) | 0 | 0.0 |
+| 5 | ¡Fuera de pista, Julián! Cuidado al reincorporarte. | 7 | 3.1 | (silencio) | 0 | 0.0 |
 | 6 | Vuelta proyectada 155.146s, +1.21s vs tu mejor. Hay margen aquí. | 10 | 7.5 | (silencio) | 0 | 0.0 |
-| 7 | Vuelta 2, 156.243 s, liderando. Conserva el ritmo, frena progresivo y temprano y mantén la presión de los neumáticos para la próxima vuelta. | 23 | 10.5 | Ahora primero. | 2 | 0.9 |
-| 8 | Bajaste 2.3s esta vuelta respecto a la anterior. Rival cerrando — revisa el ritmo. | 13 | 5.4 | Torres se acerca, a ocho décimas. | 6 | 2.1 |
-| 9 | En Pouhon, frena progresivo y temprano, mantén el ángulo del stick constante y acelera suavemente al salir para evitar perder tracción. | 21 | 7.8 | Treinta y cinco dos. | 4 | 1.4 |
+| 7 | Vuelta 2, 156.243 s, liderando. Conserva el ritmo, frena progresivo y temprano y mantén la presión de los neumáticos para la próxima vuelta. | 23 | 10.7 | Ahora primero. | 2 | 1.0 |
+| 8 | Bajaste 2.3s esta vuelta respecto a la anterior. Rival cerrando — revisa el ritmo. | 13 | 5.3 | Torres se acerca, a ocho décimas. | 6 | 2.1 |
+| 9 | En Pouhon, frena progresivo y temprano, mantén el ángulo del stick constante y acelera suavemente al salir para evitar perder tracción. | 21 | 8.0 | Treinta y cinco dos. | 4 | 1.4 |
 | 10 | Vuelta proyectada 153.610s — vas camino de récord personal. | 8 | 5.0 | (silencio) | 0 | 0.0 |
-| 11 | Briefing de pre-carrera. Ajusta el alerón trasero a posición media‑alta (≈70 % del rango) y pon 28 psi delante y 29 psi atrás para mantener el rango óptimo de 75‑95 °C. Con 26 L a 2,7 L/vuelta tienes suficiente combustible y los Hard son el compuesto correcto para la pista seca. | 50 | 22.8 | Ojo en Pouhon: ahí sueles perder tiempo. | 7 | 2.8 |
+| 11 | Briefing de pre-carrera. Ajusta el alerón trasero a posición media‑alta (≈70 % del rango) y pon 28 psi delante y 29 psi atrás para mantener el rango óptimo de 75‑95 °C. Con 26 L a 2,7 L/vuelta tienes suficiente combustible y los Hard son el compuesto correcto para la pista seca. | 50 | 22.5 | Ojo en Pouhon: ahí sueles perder tiempo. | 7 | 2.7 |

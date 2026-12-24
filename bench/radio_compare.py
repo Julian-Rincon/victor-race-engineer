@@ -161,7 +161,7 @@ class Carrera:
         self.eng, self.reloj = eng, reloj
         self.dicho: list[tuple[int, str]] = []
         self.vuelta = 0
-        eng._say = lambda text, priority=2, ttl=None: self.dicho.append((self.vuelta, text.strip()))
+        eng._say = lambda text, priority=2, ttl=None, **_: self.dicho.append((self.vuelta, text.strip()))
 
     def base(self, **cambios):
         e = self.eng
@@ -219,6 +219,7 @@ class Carrera:
 
     def correr(self):
         e, reloj = self.eng, self.reloj
+        e._reloj_visto = True     # por tiempo: lo anota el paquete lento, aquí no hay
         salida = self.base(speed=0.0, lap=0)
         self.rivales(salida, *VUELTAS[0][2:])
         self.poner(salida)
