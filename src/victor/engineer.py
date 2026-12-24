@@ -33,7 +33,7 @@ import wave
 from collections import deque, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import requests
@@ -1294,40 +1294,46 @@ def _split_sentences(text: str) -> list[str]:
     return parts or [text]
 
 
-def _tts_worker():
+def _atender(pri: int, text: str) -> None:
+    """Un mensaje de la cola: se dice, espera a la recta o se descarta."""
     global _tts_finished_at, _last_message
+    if _muted and pri >= 2:   # muted: only spotter(0) and critical(1) pass
+        _descartar(text, "en silencio")
+        return
+    if pri >= 1 and (not _can_talk(text) or (pri >= 2 and _pilot_talking.is_set())):
+        # Se encoló en recta pero ya entramos en curva: esperar.
+        _defer(pri, text)
+        return
+    _tts_busy.set()
+    _last_message = text
+    try:
+        _ducker.duck()          # baja SOLO el juego mientras Victor habla
+        sentences = _split_sentences(text) if pri >= 1 else [text]
+        for i, sentence in enumerate(sentences):
+            if i > 0 and not _can_talk(sentence):
+                # Mensaje largo (briefing, debrief): el resto sigue en la recta.
+                _defer(pri, " ".join(sentences[i:]))
+                break
+            print(f"\n[Victor P{pri}] {sentence}")
+            if not _speak_piper(sentence):
+                _speak_espeak(sentence)
+    finally:
+        # Restaurar ya si no hay más mensajes en cola; si hay, se mantiene
+        # agachado y no "bombea" el volumen entre frases seguidas.
+        if _tts_pq.empty():
+            _ducker.restore()
+        _tts_finished_at = time.time()
+        _tts_busy.clear()
+
+
+def _tts_worker():
     while True:
         pri, text = _tts_pq.get()
         if text is None:
             break
-        if _muted and pri >= 2:   # muted: only spotter(0) and critical(1) pass
-            _tts_pq.task_done()
-            continue
-        if pri >= 1 and (not _can_talk(text) or (pri >= 2 and _pilot_talking.is_set())):
-            # Se encoló en recta pero ya entramos en curva: esperar.
-            _defer(pri, text)
-            _tts_pq.task_done()
-            continue
-        _tts_busy.set()
-        _last_message = text
         try:
-            _ducker.duck()          # baja SOLO el juego mientras Victor habla
-            sentences = _split_sentences(text) if pri >= 1 else [text]
-            for i, sentence in enumerate(sentences):
-                if i > 0 and not _can_talk(sentence):
-                    # Mensaje largo (briefing, debrief): el resto sigue en la recta.
-                    _defer(pri, " ".join(sentences[i:]))
-                    break
-                print(f"\n[Victor P{pri}] {sentence}")
-                if not _speak_piper(sentence):
-                    _speak_espeak(sentence)
+            _atender(pri, text)
         finally:
-            # Restaurar ya si no hay más mensajes en cola; si hay, se mantiene
-            # agachado y no "bombea" el volumen entre frases seguidas.
-            if _tts_pq.empty():
-                _ducker.restore()
-            _tts_finished_at = time.time()
-            _tts_busy.clear()
             _tts_pq.task_done()
 
 
@@ -1375,14 +1381,65 @@ def _can_talk(text: str) -> bool:
     return _corner_map.clear_ahead_m(spline, tlen) >= need_m
 
 
+class _Frase(str):
+    """Texto en cola que sabe qué deshacer si al final no llega a sonar."""
+    deshacer: tuple = ()
+
+    def __new__(cls, texto: str, deshacer: tuple = ()):
+        frase = super().__new__(cls, texto)
+        frase.deshacer = tuple(deshacer)
+        return frase
+
+
+def _fundir(a: str, b: str) -> "_Frase":
+    return _Frase(a, getattr(a, "deshacer", ()) + getattr(b, "deshacer", ()))
+
+
+def _descartar(texto: str, motivo: str) -> None:
+    """Un mensaje que no va a sonar: queda en el log y lo que se anotó como
+    dicho se olvida, para decirlo cuando toque."""
+    for deshacer in getattr(texto, "deshacer", ()):
+        deshacer()
+    if _can_alert(f"descartado:{texto}", 60.0):      # en silencio se repite cada 6 s
+        print(f"[TTS] Mensaje descartado ({motivo}): '{texto}'")
+
+
 def _defer(priority: int, text: str, ttl: Optional[float] = None) -> None:
     """Guarda el mensaje para la próxima recta. Sin duplicados: el mismo
     texto ya en espera no se encola otra vez (en Spa se repetía 7 veces)."""
     with _deferred_lock:
-        if any(m[1] == text for m in _deferred_msgs):
-            return
+        for i, m in enumerate(_deferred_msgs):
+            if m[1] == text:
+                # Ya está en espera: lo que anotó este viaja con el que esperaba.
+                _deferred_msgs[i] = (m[0], _fundir(m[1], text), m[2], m[3])
+                return
         _deferred_msgs.append((priority, text, time.time(),
                                _DEFERRED_STALE_S if ttl is None else ttl))
+
+
+def _drenar_diferidos(ahora: float) -> None:
+    """Saca de la espera lo que ya cabe en la recta. Lo vencido (ver
+    _DEFERRED_STALE_S) se descarta en vez de decir algo desconectado del
+    momento que lo disparó."""
+    vencidos = []
+    with _deferred_lock:
+        keep = []
+        for m in _deferred_msgs:
+            if ahora - m[2] > m[3]:
+                vencidos.append(m[1])
+            else:
+                keep.append(m)
+        # Uno por vez, el más urgente primero, y solo si cabe en la
+        # recta que queda por delante.
+        keep.sort(key=lambda m: (m[0], m[2]))
+        if (keep and not (keep[0][0] >= 2 and _pilot_talking.is_set())
+                and _can_talk(keep[0][1])):
+            pri, txt = keep[0][0], keep[0][1]
+            keep = keep[1:]
+            _tts_pq.put((pri, txt))
+        _deferred_msgs[:] = keep
+    for texto in vencidos:
+        _descartar(texto, "venció")
 
 
 def _parse_tyre_range(car_id: str) -> tuple[float, float]:
@@ -1396,13 +1453,14 @@ def _parse_tyre_range(car_id: str) -> tuple[float, float]:
         return 70.0, 95.0
 
 
-def _say(text: str, priority: int = 2, ttl: Optional[float] = None):
+def _say(text: str, priority: int = 2, ttl: Optional[float] = None,
+         al_descartar: Optional[Callable[[], None]] = None):
     """Priority 0=spotter, 1=critical, 2=normal.
     Regla del piloto: en curva SOLO habla el spotter (0); todo lo demás,
     incluidas las críticas, espera a la recta (se dice al salir)."""
     if not text or not text.strip():
         return
-    text = text.strip()
+    text = _Frase(text.strip(), (al_descartar,) if al_descartar else ())
     if priority >= 1 and (not _can_talk(text) or (priority >= 2 and _pilot_talking.is_set())):
         _defer(priority, text, ttl)
         return
@@ -1922,7 +1980,16 @@ def _avisar(aviso: Optional["radio.Aviso"], ttl: Optional[float] = None) -> None
         return
     urgente = aviso.importancia == radio.CRITICO
     seguridad = urgente or aviso.clave in ("dano", "bloqueo", "fuera")
-    _say(aviso.texto, priority=1 if seguridad else 2, ttl=ttl or (90 if urgente else None))
+    marca = aviso.marca
+    _say(aviso.texto, priority=1 if seguridad else 2, ttl=ttl or (90 if urgente else None),
+         al_descartar=(lambda: _memoria.olvidar(marca)) if marca else None)
+
+
+def _devolver_posicion(previa: int, contada: int) -> None:
+    """El puesto que se iba a decir no sonó: vuelve a estar por contar."""
+    global _pos_dicha
+    if _pos_dicha == contada:
+        _pos_dicha = previa
 
 
 def _check_fast_alerts(t: Telemetry, src_name: str):
@@ -2042,8 +2109,10 @@ def _check_proactive_alerts():
     # ── Pérdida de dos o más puestos de golpe (solo carrera) ───────────────
     if _prev_position > 0 and t.position > 0 and t.session == 2:
         if t.position - _prev_position >= 2 and pasa(radio.NORMAL) and _can_alert("dirty_move"):
-            _pos_dicha = t.position          # que la vuelta no lo repita
-            _say(_memoria.frase("puestos", **radio.dicho_puesto(t.position)))
+            previa, ahora_en = _pos_dicha or _prev_position, t.position
+            _pos_dicha = ahora_en            # que la vuelta no lo repita
+            _say(_memoria.frase("puestos", **radio.dicho_puesto(ahora_en)),
+                 al_descartar=lambda: _devolver_posicion(previa, ahora_en))
     _prev_position = t.position
 
 
@@ -2127,9 +2196,15 @@ def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int):
         cada=cfg.LAP_TIME_EVERY, zona=zona)
     aviso = radio.elegir(_memoria, candidatos, time.time(), _pasa(t))
     # Lo que se calla se descarta: la posición se da por contada igual.
+    previa = _pos_dicha
     _pos_dicha, _deltas_previos = pos, deltas
     if aviso:
-        _say(aviso.texto, ttl=20)
+        def no_sono(marca=aviso.marca, era_puesto=aviso.clave == "posicion"):
+            if marca:
+                _memoria.olvidar(marca)
+            if era_puesto:
+                _devolver_posicion(previa, pos)
+        _say(aviso.texto, ttl=20, al_descartar=no_sono)
 
     # Gap mode: lo pidió él, así que se dice aunque haya pelea.
     if _gap_mode and t.lap >= 2 and (delante or detras):
@@ -2603,27 +2678,8 @@ def main():
                     target=_post_race_debrief, args=(t, laps_snap), daemon=True
                 ).start()
 
-            # Drain deferred messages when clear of braking zone — descarta
-            # las que ya vencieron (ver _DEFERRED_STALE_S) en vez de hablar
-            # algo desconectado del momento que lo disparó.
             if _deferred_msgs and not _tts_busy.is_set():
-                with _deferred_lock:
-                    now_drain = time.time()
-                    keep = []
-                    for m in _deferred_msgs:
-                        if now_drain - m[2] > m[3]:
-                            print(f"[TTS] Mensaje diferido descartado (venció): '{m[1]}'")
-                        else:
-                            keep.append(m)
-                    # Uno por vez, el más urgente primero, y solo si cabe en la
-                    # recta que queda por delante.
-                    keep.sort(key=lambda m: (m[0], m[2]))
-                    if (keep and not (keep[0][0] >= 2 and _pilot_talking.is_set())
-                            and _can_talk(keep[0][1])):
-                        pri, txt = keep[0][0], keep[0][1]
-                        keep = keep[1:]
-                        _tts_pq.put((pri, txt))
-                    _deferred_msgs[:] = keep
+                _drenar_diferidos(time.time())
 
             # Proactive alerts every 6 s (solo con el juego en pista)
             now = time.time()

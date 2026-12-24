@@ -342,3 +342,145 @@ def test_setup_admite_hasta_veinticinco_palabras(pregunta):
     assert 14 < radio.palabras(_SETUP_20) <= 25
     assert pregunta.di("¿qué alerón llevo?", _SETUP_20) == [_SETUP_20]
     assert pregunta.di("cuéntame algo", _SETUP_20) != [_SETUP_20]      # lo demás, catorce
+
+
+# ─── 1. Lo que no llega a sonar no queda anotado como dicho ──────────────────
+
+def test_memoria_olvidar_devuelve_lo_que_habia():
+    m = radio.Memoria()
+    leve = m.decir("fuel", 1, ahora=0, rearme=600)
+    grave = m.decir("fuel", 2, ahora=10, rearme=600)
+    m.olvidar(grave)                                  # el grave no sonó
+    assert not m.decir("fuel", 1, ahora=20, rearme=600)    # el leve sí se oyó
+    assert m.decir("fuel", 2, ahora=30, rearme=600)
+    m.reset()
+    m.olvidar(leve)                                   # de otra carrera: nada
+
+
+def test_memoria_olvidar_en_cualquier_orden():
+    m = radio.Memoria()
+    leve = m.decir("fuel", 1, ahora=0, rearme=600)
+    grave = m.decir("fuel", 2, ahora=10, rearme=600)
+    m.olvidar(leve)
+    assert not m.decir("fuel", 2, ahora=20, rearme=600)    # el grave sigue en espera
+    m.olvidar(grave)
+    assert m.decir("fuel", 1, ahora=30, rearme=600)
+
+
+class _Pista:
+    """Recta o curva a voluntad, y la cola de TTS atendida a mano."""
+
+    def __init__(self, p, monkeypatch):
+        self.p, self.eng, self.t = p, p.eng, p.t
+        self.curva, self.sonado = False, []
+        monkeypatch.setattr(p.eng, "_in_corner", lambda: self.curva)
+        monkeypatch.setattr(p.eng, "_speak_piper", lambda s: self.sonado.append(s) or True)
+        monkeypatch.setattr(p.eng, "_ducker",
+                            type("D", (), {"duck": lambda s: None, "restore": lambda s: None})())
+
+    def atender(self):
+        """Lo que hace el hilo de TTS con lo encolado."""
+        while self.p.spoken:
+            self.eng._atender(*self.p.spoken.pop(0))
+
+    def vencer(self):
+        self.eng._drenar_diferidos(self.eng.time.time() + 10_000)
+
+
+@pytest.fixture
+def recta(carrera, monkeypatch):
+    carrera.t.fuel_laps = 3.2                    # «combustible para tres vueltas»
+    carrera.t.time_left = 3_000_000
+    return _Pista(carrera, monkeypatch)
+
+
+def test_aviso_vencido_en_curva_se_vuelve_a_decir(recta, capsys):
+    recta.curva = True
+    recta.eng._check_proactive_alerts()
+    assert len(recta.eng._deferred_msgs) == 1
+    recta.vencer()
+    assert "descartado" in capsys.readouterr().out
+    recta.curva = False
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    assert len(recta.sonado) >= 1 and "combustible" in " ".join(recta.sonado).lower()
+
+
+def test_mientras_espera_no_se_encola_otro_igual(recta):
+    recta.curva = True
+    for _ in range(5):
+        recta.eng._check_proactive_alerts()
+    assert len(recta.eng._deferred_msgs) == 1
+
+
+def test_aviso_callado_se_vuelve_a_decir_al_volver(recta, monkeypatch, capsys):
+    monkeypatch.setattr(recta.eng, "_muted", True)
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    assert recta.sonado == [] and "descartado" in capsys.readouterr().out.lower()
+    monkeypatch.setattr(recta.eng, "_muted", False)
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    assert "combustible" in " ".join(recta.sonado).lower()
+
+
+def test_callado_no_llena_el_log(recta, monkeypatch, capsys):
+    monkeypatch.setattr(recta.eng, "_muted", True)
+    for _ in range(30):
+        recta.eng._check_proactive_alerts()
+        recta.atender()
+    assert capsys.readouterr().out.lower().count("descartado") <= 3     # una por variante
+
+
+def test_lo_que_si_sono_no_se_repite(recta):
+    for _ in range(5):
+        recta.eng._check_proactive_alerts()
+        recta.atender()
+    assert len([x for x in recta.sonado if "ombustible" in x]) <= 2
+    dicho = list(recta.sonado)
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    assert recta.sonado == dicho
+
+
+def test_gomas_bien_perdido_se_vuelve_a_decir(recta):
+    recta.t.fuel_laps = 12.0
+    recta.t.tyre_rl = recta.t.tyre_rr = 110.0
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    recta.t.tyre_rl = recta.t.tyre_rr = 85.0
+    recta.curva = True
+    recta.eng._check_proactive_alerts()          # «bien otra vez» espera y vence
+    recta.vencer()
+    recta.curva, recta.sonado[:] = False, []
+    recta.eng._check_proactive_alerts()
+    recta.atender()
+    assert any("bien" in x.lower() for x in recta.sonado), recta.sonado
+
+
+def test_puesto_perdido_que_no_sono_lo_dice_la_vuelta(recta, monkeypatch):
+    recta.t.fuel_laps = 12.0
+    monkeypatch.setattr(recta.eng, "_prev_position", 2)
+    monkeypatch.setattr(recta.eng, "_pos_dicha", 2)
+    recta.curva = True
+    recta.eng._check_proactive_alerts()          # «ahora cuarto» espera y vence
+    recta.vencer()
+    recta.curva = False
+    recta.eng._announce_lap(2, 151_000, 2.7, 4)
+    recta.atender()
+    assert any("cuarto" in x.lower() for x in recta.sonado), recta.sonado
+
+
+def test_vuelta_vencida_no_bloquea_el_rival(recta):
+    recta.t.fuel_laps = 12.0
+    recta.t.cars_data = [{"idx": 5, "race_pos": 5, "spline": 0.494, "speed": 180,
+                          "driver_name": "Perez"}]
+    recta.eng._gap_snapshots[5].extend([3.0, 0.9])        # se acerca
+    recta.curva = True
+    recta.eng._announce_lap(2, 151_000, 2.7, 4)
+    assert any("Perez" in m[1] for m in recta.eng._deferred_msgs)
+    recta.vencer()
+    recta.curva = False
+    recta.eng._announce_lap(3, 151_000, 2.7, 4)
+    recta.atender()
+    assert any("Perez" in x for x in recta.sonado), recta.sonado

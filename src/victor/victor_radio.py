@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 # ─── Presupuestos, importancia y niveles ─────────────────────────────────────
@@ -48,12 +49,21 @@ _REARME = {"fuel": 600, "fuel_critico": 150, "fuel_plan": 900, "gomas": 300,
 _REARME_VUELTA = {"sector": 450, "ritmo": 450, "rival": 150}   # récord, posición y tiempo no
 
 
+@dataclass(eq=False)
+class Marca:
+    """Algo anotado como dicho. Si al final no suena, se olvida esa marca."""
+    clave: str
+    nivel: int                      # 0 = «ya se normalizó»
+    cuando: float
+
+
 @dataclass(frozen=True)
 class Aviso:
     importancia: int
     texto: str
     clave: str = ""
     nivel: int = 1                  # gravedad: si sube, se puede repetir
+    marca: Optional[Marca] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -282,35 +292,51 @@ CLAVES_CRITICAS = {"combustible_critico", "gomas_limite", "dano_box_choque", "da
 
 
 class Memoria:
-    """Lo ya dicho. Un aviso vuelve solo si empeoró de nivel o pasó mucho."""
+    """Lo ya dicho (o en espera de sonar). Un aviso vuelve solo si empeoró de
+    nivel o pasó mucho. La tocan varios hilos."""
 
     def __init__(self) -> None:
-        self._dicho: dict[str, tuple[int, float]] = {}
+        self._dicho: dict[str, list[Marca]] = {}
         self._variante: dict[str, int] = {}
+        self._lock = threading.Lock()
 
-    def decir(self, clave: str, nivel: int, ahora: float, rearme: float) -> bool:
-        previo = self._dicho.get(clave)
-        if previo and nivel <= previo[0] and ahora - previo[1] < rearme:
-            return False
-        self._dicho[clave] = (nivel, ahora)
-        return True
+    def _anotar(self, marcas: list[Marca], marca: Marca) -> Marca:
+        marcas.append(marca)
+        del marcas[:-4]             # solo hace falta poder deshacer lo reciente
+        return marca
 
-    def resuelto(self, clave: str, critico: int = 2) -> bool:
-        """True una sola vez si lo que se avisó como crítico ya se normalizó."""
-        previo = self._dicho.get(clave)
-        if previo and previo[0] >= critico:
-            del self._dicho[clave]
-            return True
-        return False
+    def decir(self, clave: str, nivel: int, ahora: float, rearme: float) -> Optional[Marca]:
+        with self._lock:
+            marcas = self._dicho.setdefault(clave, [])
+            if marcas and nivel <= marcas[-1].nivel and ahora - marcas[-1].cuando < rearme:
+                return None
+            return self._anotar(marcas, Marca(clave, nivel, ahora))
+
+    def resuelto(self, clave: str, critico: int = 2) -> Optional[Marca]:
+        """Una sola vez si lo que se avisó como crítico ya se normalizó."""
+        with self._lock:
+            marcas = self._dicho.get(clave)
+            if not marcas or marcas[-1].nivel < critico:
+                return None
+            return self._anotar(marcas, Marca(clave, 0, 0.0))
+
+    def olvidar(self, marca: Marca) -> None:
+        """Lo anotado no llegó a sonar: queda lo que hubiera antes."""
+        with self._lock:
+            marcas = self._dicho.get(marca.clave, [])
+            if marca in marcas:
+                marcas.remove(marca)
 
     def caducar(self, clave: str, critico: int) -> None:
         """Ya no pasa nada: lo que se avisó como menor se olvida sin anunciarlo."""
-        previo = self._dicho.get(clave)
-        if previo and 0 < previo[0] < critico:
-            del self._dicho[clave]
+        with self._lock:
+            marcas = self._dicho.get(clave)
+            if marcas and 0 < marcas[-1].nivel < critico:
+                del self._dicho[clave]
 
     def reset(self) -> None:
-        self._dicho.clear()
+        with self._lock:
+            self._dicho.clear()
 
     def frase(self, clave: str, **datos: str) -> str:
         """Siguiente variante de `clave`: nunca la misma dos veces seguidas."""
@@ -323,16 +349,18 @@ class Memoria:
 def _emitir(m: Memoria, pasa: Callable[[int], bool], importancia: int, clave: str, nivel: int,
             ahora: float, rearme: str, frase: str, **datos: str) -> Optional[Aviso]:
     """Lo que el nivel de charla calla NO queda anotado: se descarta y ya."""
-    if not pasa(importancia) or not m.decir(clave, nivel, ahora, _REARME[rearme]):
+    marca = pasa(importancia) and m.decir(clave, nivel, ahora, _REARME[rearme])
+    if not marca:
         return None
-    return Aviso(importancia, m.frase(frase, **datos), clave)
+    return Aviso(importancia, m.frase(frase, **datos), clave, marca=marca)
 
 
 def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str,
                  critico: int = 2) -> Optional[Aviso]:
-    if pasa(IMPORTANTE) and m.resuelto(clave, critico):
-        return Aviso(IMPORTANTE, m.frase(frase), clave)
-    return None
+    marca = pasa(IMPORTANTE) and m.resuelto(clave, critico)
+    if not marca:
+        return None
+    return Aviso(IMPORTANTE, m.frase(frase), clave, marca=marca)
 
 
 # ─── Combustible ─────────────────────────────────────────────────────────────
@@ -502,7 +530,7 @@ def aviso_dano(m: Memoria, zona: str, veredicto: str, choque: bool = True,
         texto = m.frase("dano_seguir_choque" if choque else "dano_seguir", zona=zona)
     else:
         texto = m.frase("dano_leve", zona=zona)
-    return Aviso(CRITICO if box else IMPORTANTE, texto, "dano")
+    return Aviso(CRITICO if box else IMPORTANTE, texto, "dano", marca=nuevo)
 
 
 def dano_reparado(m: Memoria, pasa: Callable[[int], bool] = _si) -> Optional[Aviso]:
@@ -610,8 +638,11 @@ def elegir(m: Memoria, candidatos: list[Aviso], ahora: float,
         if not pasa(a.importancia):
             continue
         rearme = _REARME_VUELTA.get(a.clave.split("-")[0])
-        if rearme is None or m.decir(a.clave, a.nivel, ahora, rearme):
+        if rearme is None:
             return a
+        marca = m.decir(a.clave, a.nivel, ahora, rearme)
+        if marca:
+            return replace(a, marca=marca)
     return None
 
 
