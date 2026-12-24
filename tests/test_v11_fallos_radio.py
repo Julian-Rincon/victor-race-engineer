@@ -23,3 +23,180 @@ import victor_radio as radio
 ])
 def test_tiempo_en_el_minuto_justo_dice_el_minuto(ms, dicho):
     assert radio.tiempo(ms) == dicho
+
+
+# ─── 9. Concordancia y presupuesto en TODAS las plantillas ───────────────────
+
+_MAL_DICHO = (
+    r"\bquedan (una vuelta|menos de una|un litro|uno)\b",
+    r"\bqueda (dos|tres|cuatro|cinco)\b",
+    r"\buno (litros?|vueltas?|segundos?)\b",
+    r"\bun uno\b",
+    r"\b(golpe|daño|toque|fuerte) (izquierda|derecha|centro)\b",
+    r"\bgolpe a (delante|detrás)\b",
+    r"\b(a|bajas) puesto\b",
+    r"\b(vas|terminas) puesto\b",
+    r"\b(tienes|quedan?) un litros\b",
+    r"\ba el\b",
+    r"[.!?] [a-záéíóúñ]",                # minúscula tras punto
+)
+
+
+def _bien_dicho(texto, tipo):
+    assert texto and texto.strip()
+    assert radio.palabras(texto) <= radio.PRESUPUESTO[tipo], f"{tipo}: {texto!r}"
+    assert not any(c.isdigit() for c in texto), f"cifras sin decir: {texto!r}"
+    for patron in _MAL_DICHO:
+        assert not re.search(patron, texto.lower() if "[.!?]" not in patron else texto), \
+            f"mal dicho ({patron}): {texto!r}"
+
+
+def _todas_las_variantes(clave, **datos):
+    m = radio.Memoria()
+    return {m.frase(clave, **datos) for _ in radio.FRASES[clave]}
+
+
+def test_frases_de_combustible_con_todas_las_cantidades():
+    m = radio.Memoria()
+    cantidades = [x / 10 for x in range(1, 41)] + list(range(4, 60))
+    for tengo, faltan in itertools.product(cantidades, [None, 0.4, 1, 2, 3, 4, 8, 21, 31, 40, 55]):
+        for _ in range(2):                                # las dos variantes
+            m.reset()
+            a = radio.aviso_combustible(m, tengo, faltan, ahora=0)
+            if a:
+                _bien_dicho(a.texto, "critico" if a.importancia == radio.CRITICO else "aviso")
+    for v in [0.0, 0.5] + list(range(1, 100)):
+        for texto in _todas_las_variantes("combustible_no_llega", n=radio.vueltas(v)):
+            _bien_dicho(texto, "aviso")
+        # «combustible_bajo» solo suena con 1 a 3 vueltas (arriba se mide el
+        # presupuesto); la concordancia se comprueba con cualquier cantidad.
+        for texto in _todas_las_variantes("combustible_bajo", n=radio.vueltas(v)):
+            assert not any(re.search(p, texto.lower()) for p in _MAL_DICHO[:2]), texto
+
+
+@pytest.mark.parametrize("pct", range(1, 11))
+def test_frase_de_ahorro_con_cada_porcentaje(pct):
+    faltan = 100.0
+    tengo = faltan - pct + 0.001                          # ceil(...) == pct
+    for _ in range(2):
+        a = radio.aviso_combustible(radio.Memoria(), tengo, faltan, ahora=0)
+        _bien_dicho(a.texto, "aviso")
+    f = _foto(vueltas_comb=tengo, restantes=faltan)
+    for kind in ("fuel", "pit"):
+        _bien_dicho(radio.responder(kind, f).texto, "respuesta")
+    _bien_dicho(radio.briefing({}, tengo, faltan), "resumen")
+    if pct == 1:
+        assert "uno por ciento" in radio.responder("fuel", f).texto
+
+
+def test_frases_de_dano_en_cada_zona():
+    for zona, veredicto, choque, variante in itertools.product(
+            radio.ZONAS_DANO, ("box", "seguir", "leve"), (True, False), (0, 1, 2)):
+        m = radio.Memoria()
+        for _ in range(variante):
+            radio.aviso_dano(m, zona, veredicto, choque=True)
+            m.reset()
+        a = radio.aviso_dano(m, zona, veredicto, choque=choque)
+        _bien_dicho(a.texto, "critico" if veredicto == "box" else "aviso")
+
+
+@pytest.mark.parametrize("zona, dicho", [
+    ("izquierda", "a la izquierda"), ("derecha", "a la derecha"), ("delante", "delante"),
+    ("detrás", "detrás"), ("centro", "en el centro"),
+])
+def test_golpe_dice_la_zona_como_en_castellano(zona, dicho):
+    a = radio.aviso_dano(radio.Memoria(), zona, "seguir", choque=True)
+    assert f"Golpe {dicho}." in a.texto
+
+
+@pytest.mark.parametrize("pos", range(1, 65))
+def test_puestos_en_cada_posicion(pos):
+    for texto in _todas_las_variantes("puestos", **radio.dicho_puesto(pos)):
+        _bien_dicho(texto, "aviso")
+    f = _foto(posicion=pos, coches=64)
+    for kind in ("pos", "status"):
+        r = radio.responder(kind, f)
+        _bien_dicho(r.texto, "respuesta")
+        _bien_dicho(r.detalle, "resumen")
+    _bien_dicho(radio.debrief(pos), "resumen")
+    for a in radio.fin_de_vuelta(
+            sesion=2, vuelta=2, tiempo_ms=102_600, mejor_previo_ms=102_000, mejor_ms=102_000,
+            posicion=pos, posicion_dicha=pos + 1, rivales=[], deltas=None, deltas_previos=None,
+            tiempos=[], nivel="normal", cada=3):
+        _bien_dicho(a.texto, "vuelta")
+
+
+def test_bajas_al_puesto_once():
+    assert radio.dicho_puesto(11)["a"] == "al puesto once"
+    assert radio.dicho_puesto(2)["a"] == "a segundo"
+    assert "Bajas al puesto once." in _todas_las_variantes("puestos", **radio.dicho_puesto(11))
+
+
+def test_frases_de_gomas_bloqueo_y_proyeccion():
+    sujetos = list(radio._RUEDA_GOMA) + list(radio._GRUPOS.values())
+    for sujeto, estado in itertools.product(sujetos, ("calientes", "frias")):
+        clave = "gomas_calientes" if estado == "calientes" else "gomas_frias"
+        for texto in _todas_las_variantes(clave, sujeto=radio._con_estado(estado, sujeto)):
+            _bien_dicho(texto, "aviso")
+    for sujeto in sujetos:
+        for texto in _todas_las_variantes("gomas_limite", sujeto=sujeto):
+            _bien_dicho(texto, "critico")
+    for rueda in radio.RUEDAS:
+        for texto in _todas_las_variantes("bloqueo", rueda=rueda):
+            _bien_dicho(texto, "aviso")
+    for clave, s in itertools.product(("proy_mejor", "proy_peor"),
+                                      [x / 20 for x in range(1, 200)] + list(range(10, 100))):
+        for texto in _todas_las_variantes(clave, n=radio.diferencia(s)):
+            _bien_dicho(texto, "aviso")
+
+
+def _foto(**kw):
+    base = dict(posicion=4, coches=11, sesion=2, delante=radio.Rival("Torres", 0.8, -0.3, True),
+                detras=radio.Rival("Perez", 2.4, 0.0, False), litros=12.0, vueltas_comb=8.4,
+                consumo=2.7, restantes=None, temps=(85, 85, 99, 98), rango=(75, 95),
+                desgaste=96.0, danos=(0, 0, 0, 0, 0), deltas=[0, 320, 40])
+    base.update(kw)
+    return radio.Foto(**base)
+
+
+KINDS = ("fuel", "gap", "pos", "tyres", "damage", "pit", "sector", "status", "setup", "free")
+
+
+@pytest.mark.parametrize("litros", [1.0, 2.0, 21.0, 31.0, 100.0, 101.0])
+def test_litros_concuerdan(litros):
+    for comb in (0.0, 0.4, 1.2, 8.0):
+        r = radio.responder("fuel", _foto(litros=litros, vueltas_comb=comb, consumo=1.0))
+        _bien_dicho(r.detalle, "resumen")
+    assert radio.responder("fuel", _foto(litros=1.0, vueltas_comb=0.0)).detalle.startswith(
+        "Tienes un litro.")
+
+
+def test_respuestas_con_todas_las_combinaciones():
+    nombres = ("Verstappen", "El de delante")
+    rivales = [None] + [radio.Rival(n, g, -0.5, True) for n in nombres for g in (0.05, 4.9, 45.0)]
+    for kind, riv, comb, rest, temps, danos, pos in itertools.product(
+            KINDS, rivales, (0.0, 0.4, 1.2, 3.0, 30.0), (None, 0.4, 2, 45),
+            ((0, 0, 0, 0), (85, 85, 112, 85), (99, 85, 99, 85)),
+            ((0, 0, 0, 0, 0), (0, 0, 40, 0, 0), (0, 0, 0, 70, 0), (0, 0, 0, 0, 35),
+             (10, 0, 0, 0, 0)),
+            (1, 24, 34)):
+        detras = riv and radio.Rival(riv.nombre.replace("delante", "atrás"), riv.gap, -0.5, False)
+        f = _foto(posicion=pos, coches=40, delante=riv, detras=detras, vueltas_comb=comb,
+                  restantes=rest, temps=temps, danos=danos, litros=comb * 2.7)
+        r = radio.responder(kind, f)
+        _bien_dicho(r.texto, "respuesta")
+        _bien_dicho(r.detalle, "resumen")
+
+
+def test_bandera_azul_sin_nombre(eng, spoken, monkeypatch):
+    monkeypatch.setattr(eng, "_in_corner", lambda: False)
+    monkeypatch.setattr(eng._corner_map, "clear_ahead_m", lambda *a: float("inf"))
+    eng._alert_times.clear()
+    eng._reset_spotter()
+    t = eng.Telemetry(speed=180, spline=0.30, track_len=7000, lap=3, session=2,
+                      cars_data=[{"idx": 1, "spline": 0.29, "speed": 180, "lap": 4,
+                                  "driver_name": ""}])
+    eng._current = t
+    eng._run_spotter(t)
+    azules = [x for _, x in spoken if x.startswith("Bandera azul")]
+    assert azules == ["Bandera azul — cede al líder, viene por detrás."]

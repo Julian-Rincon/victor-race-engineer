@@ -244,7 +244,8 @@ def _cabe(texto, tipo):
 
 
 def test_presupuesto_de_todas_las_frases_fijas():
-    datos = dict(n="dos", sujeto="Trasera izquierda", zona="izquierda", rueda="delante izquierda")
+    datos = dict(n="dos", sujeto="Trasera izquierda", zona="izquierda", rueda="delante izquierda",
+                 a="al puesto once")
     for clave, variantes in radio.FRASES.items():
         tipo = "critico" if clave in radio.CLAVES_CRITICAS else "aviso"
         for v in variantes:

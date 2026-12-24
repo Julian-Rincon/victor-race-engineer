@@ -101,6 +101,18 @@ def ordinal(n: int) -> str:
     return _ORDINALES[n] if 0 < n < len(_ORDINALES) else f"puesto {numero(n)}"
 
 
+def dicho_puesto(pos: int) -> dict[str, str]:
+    """El puesto según cómo se use: «segundo», «a segundo», y a partir del
+    undécimo «al puesto once» / «en el puesto once»."""
+    o = ordinal(pos)
+    alto = o.startswith("puesto ")
+    return {"n": o, "a": f"al {o}" if alto else f"a {o}", "en": f"en el {o}" if alto else o}
+
+
+def _por_ciento(n: int) -> str:
+    return "uno por ciento" if n == 1 else f"un {numero(n)} por ciento"
+
+
 def _may(s: str) -> str:
     """Mayúscula inicial, también tras «¡»."""
     for i, c in enumerate(s):
@@ -241,11 +253,10 @@ FRASES: dict[str, tuple[str, ...]] = {
     "combustible_critico": ("Box, box. Combustible.", "Entra ahora. Casi sin combustible.",
                             "A boxes ya. Combustible."),
     "combustible_bajo": ("Combustible para {n}. Piensa en la parada.",
-                         "Quedan {n} de combustible. Planea boxes."),
+                         "Tienes {n} de combustible. Planea boxes."),
     "combustible_justo": ("Combustible justo. Cuida el acelerador.",
                           "Llegas justo. Levanta antes."),
-    "combustible_ahorra": ("Ahorra un {n} por ciento y llegas.",
-                           "Para llegar, ahorra un {n} por ciento."),
+    "combustible_ahorra": ("Ahorra {n} y llegas.", "Para llegar, ahorra {n}."),
     "combustible_no_llega": ("No llegas por {n}. Parada.", "Corto por {n}. Hay parada."),
     "combustible_ok": ("Combustible bien otra vez.", "Combustible bien, ya está."),
     "gomas_limite": ("{sujeto} al límite. Afloja.", "{sujeto} al límite. Baja."),
@@ -263,7 +274,7 @@ FRASES: dict[str, tuple[str, ...]] = {
     "dano_reparado": ("Coche reparado.", "Daño reparado."),
     "bloqueo": ("Bloqueas {rueda}.", "Bloqueo {rueda}. Frena progresivo."),
     "fuera_pista": ("Cuidado al volver.", "Vuelve con calma."),
-    "puestos": ("Ahora {n}.", "Bajas a {n}."),
+    "puestos": ("Ahora {n}.", "Bajas {a}."),
     "proy_mejor": ("Vas {n} mejor que tu mejor.", "Ganas {n} contra tu mejor."),
     "proy_peor": ("Vas {n} detrás de tu mejor.", "Pierdes {n} contra tu mejor."),
 }
@@ -354,7 +365,7 @@ def aviso_combustible(m: Memoria, tengo: float, faltan: Optional[int], ahora: fl
         return _normalizado(m, pasa, "fuel", "combustible_ok") if estado == "llega" else None
     if tengo <= COMB_CRITICO and estado != "justo":
         return _emitir(m, pasa, CRITICO, "fuel", 2, ahora, "fuel_critico", "combustible_critico")
-    pct = str(numero(_pct_ahorro(tengo, faltan))) if estado == "ahorra" else ""
+    pct = _por_ciento(_pct_ahorro(tengo, faltan)) if estado == "ahorra" else ""
     if tengo <= COMB_BAJO:
         frase, datos = {"ahorra": ("combustible_ahorra", {"n": pct}),
                         "justo": ("combustible_justo", {})}.get(
@@ -450,8 +461,13 @@ def veredicto_dano(danos) -> str:
     return "seguir" if max(danos) >= DANO_AVISO else ""
 
 
+_ZONA_DICHA = {"delante": "delante", "detrás": "detrás", "izquierda": "a la izquierda",
+               "derecha": "a la derecha", "centro": "en el centro"}
+
+
 def _zona(danos) -> str:
-    return ZONAS_DANO[max(range(5), key=lambda i: danos[i])]
+    """La pieza más dañada, ya dicha como va en la frase."""
+    return _ZONA_DICHA[ZONAS_DANO[max(range(5), key=lambda i: danos[i])]]
 
 
 def aviso_dano(m: Memoria, zona: str, veredicto: str, choque: bool = True,
@@ -459,6 +475,7 @@ def aviso_dano(m: Memoria, zona: str, veredicto: str, choque: bool = True,
     """Un golpe nuevo (`choque`) se dice siempre; el daño que sigue ahí, solo
     si empeoró o pasó mucho."""
     box = veredicto == "box"
+    zona = _ZONA_DICHA.get(zona, zona)
     nuevo = m.decir("dano", 2 if box else 1, ahora, _REARME["dano"])
     if not (choque or nuevo):
         return None
@@ -608,11 +625,15 @@ def _gastadas(f: Foto) -> bool:
     return 0 < f.desgaste < DESGASTE_AVISO
 
 
+def _litros(f: Foto) -> str:
+    return _cuantos(int(round(f.litros)), "litro", "litros", False)
+
+
 def _r_combustible(f: Foto) -> Respuesta:
     estado = estado_combustible(f.vueltas_comb, f.restantes)
     if estado == "sin_dato":
         texto = "Aún no sé el consumo." if f.litros > 0 else "Sin dato de combustible."
-        litros = f"Tienes {numero(round(f.litros))} litros. " if f.litros > 0 else ""
+        litros = f"Tienes {_litros(f)}. " if f.litros > 0 else ""
         return Respuesta(texto, f"{litros}Necesito una vuelta completa para calcular.")
     if estado == "autonomia":
         cola = " Entra ya." if f.vueltas_comb < 1 else ""
@@ -624,14 +645,14 @@ def _r_combustible(f: Foto) -> Respuesta:
     elif estado == "justo":
         texto = "Alcanza justo. Cuida el acelerador."
     elif estado == "ahorra":
-        texto = f"No alcanza. Ahorra un {numero(_pct_ahorro(f.vueltas_comb, f.restantes))} por ciento."
+        texto = f"No alcanza. Ahorra {_por_ciento(_pct_ahorro(f.vueltas_comb, f.restantes))}."
     else:
         deficit = f.restantes - f.vueltas_comb
         falta = "Te faltan" if int(deficit + 1e-6) > 1 else "Te falta"
         texto = f"No alcanza. {falta} {vueltas(deficit)}."
     gasto = f" Gastas {_decimal(f.consumo)} por vuelta." if f.consumo > 0 else ""
-    return Respuesta(texto, f"Quedan {numero(round(f.litros))} litros, para "
-                            f"{vueltas(f.vueltas_comb)}.{gasto}")
+    queda = "Queda" if round(f.litros) == 1 else "Quedan"
+    return Respuesta(texto, f"{queda} {_litros(f)}, para {vueltas(f.vueltas_comb)}.{gasto}")
 
 
 def _gap(r: Rival, con_nombre: bool = True) -> str:
@@ -663,7 +684,7 @@ def _r_posicion(f: Foto) -> Respuesta:
     if f.posicion <= 0:
         return Respuesta("Sin dato de posición.", "La telemetría todavía no marca tu posición.")
     texto = "Vas primero." if f.posicion == 1 else _may(f"{ordinal(f.posicion)}.")
-    de = f"Vas {ordinal(f.posicion)} de {numero(f.coches)}."
+    de = f"Vas {dicho_puesto(f.posicion)['en']} de {numero(f.coches)}."
     gaps = " ".join(_gap(r) for r in (f.delante, f.detras) if r)
     return Respuesta(texto, f"{de} {gaps}".strip())
 
@@ -730,10 +751,10 @@ def _r_pit(f: Foto) -> Respuesta:
     elif estado == "justo":
         texto = "Sin parar llegas justo."
     elif estado == "ahorra":
-        texto = f"Puedes no parar: ahorra un {numero(_pct_ahorro(f.vueltas_comb, f.restantes))} por ciento."
+        texto = f"Puedes no parar: ahorra {_por_ciento(_pct_ahorro(f.vueltas_comb, f.restantes))}."
     elif estado == "autonomia":
-        lead = "Entra ya. " if f.vueltas_comb <= COMB_CRITICO else "Tienes "
-        texto = _may(f"{lead}combustible para {vueltas(f.vueltas_comb)}.")
+        lead = "Entra ya. Combustible" if f.vueltas_comb <= COMB_CRITICO else "Tienes combustible"
+        texto = f"{lead} para {vueltas(f.vueltas_comb)}."
     else:
         texto = "Aún no tengo consumo para decirlo."
     comb = (f"Combustible para {vueltas(f.vueltas_comb)}." if f.vueltas_comb > 0
@@ -775,25 +796,40 @@ def _problema(f: Foto) -> str:
     return "Gomas muy gastadas." if _gastadas(f) else ""
 
 
+def _unir(partes: list[str], tipo: str, sobran) -> str:
+    """Une las partes; si no caben en el presupuesto, quita las de `sobran` en
+    ese orden."""
+    partes = list(partes)
+    for s in sobran:
+        if palabras(" ".join(partes)) <= PRESUPUESTO[tipo]:
+            break
+        if s in partes:
+            partes.remove(s)
+    return " ".join(partes)
+
+
 def _r_estado(f: Foto) -> Respuesta:
     partes = []
     if f.posicion > 0:
         partes.append(_may(f"{ordinal(f.posicion)}."))
     cerca = [r for r in (f.delante, f.detras) if r and r.gap < _RIVAL_RELEVANTE_S]
     rival = min(cerca, key=lambda r: r.gap) if cerca else f.delante or f.detras
+    frase_rival = ""
     if rival:
         nombre = rival.nombre if rival.nombre and not rival.nombre.startswith("El ") else ""
         lado = "Delante" if rival.delante else "Detrás"
-        partes.append(f"{nombre} a {diferencia(rival.gap)}{'' if rival.delante else ' detrás'}."
-                      if nombre else f"{lado} a {diferencia(rival.gap)}.")
+        frase_rival = (f"{nombre} a {diferencia(rival.gap)}{'' if rival.delante else ' detrás'}."
+                       if nombre else f"{lado} a {diferencia(rival.gap)}.")
+        partes.append(frase_rival)
     problema = _problema(f)
     if problema:
         partes.append(problema)
-    texto = " ".join(partes) or "Sin datos de carrera."
+    # Si no cabe, sobra el rival: el puesto y el problema deciden más.
+    texto = _unir(partes, "respuesta", [frase_rival]) or "Sin datos de carrera."
 
     det = []
     if f.posicion > 0:
-        det.append(f"Vas {ordinal(f.posicion)} de {numero(f.coches)}.")
+        det.append(f"Vas {dicho_puesto(f.posicion)['en']} de {numero(f.coches)}.")
     det += [_gap(r) for r in (f.delante, f.detras) if r]
     if f.vueltas_comb > 0:
         det.append(f"Combustible para {vueltas(f.vueltas_comb)}.")
@@ -802,7 +838,8 @@ def _r_estado(f: Foto) -> Respuesta:
         det.append(f"{_con_estado(estado, sujeto)}.")
     det.append("Daño fuerte." if veredicto_dano(f.danos) == "box" else
                "Con daño." if max(f.danos) >= 1 else "Sin daños.")
-    return Respuesta(texto, " ".join(det))
+    sobran = ["Sin daños."] + [_gap(r) for r in (f.detras, f.delante) if r]
+    return Respuesta(texto, _unir(det, "resumen", sobran))
 
 
 def responder(kind: str, f: Foto, *, pide_grados: bool = False, lado: str = "") -> Respuesta:
@@ -856,8 +893,8 @@ def briefing(memoria: dict, vueltas_comb: float = 0.0, restantes: Optional[int] 
     if estado == "falta":
         return "El combustible no alcanza. Hay que parar."
     if estado == "ahorra":
-        return (f"El combustible no alcanza por poco. Ahorra un "
-                f"{numero(_pct_ahorro(vueltas_comb, restantes))} por ciento.")
+        return (f"El combustible no alcanza por poco. Ahorra "
+                f"{_por_ciento(_pct_ahorro(vueltas_comb, restantes))}.")
     zonas = [z for z in map(_zona_hablable, memoria.get("recurring_weak_zones", [])) if z]
     if zonas:
         return f"Ojo en {zonas[-1]}: ahí sueles perder tiempo."
@@ -875,7 +912,8 @@ def briefing(memoria: dict, vueltas_comb: float = 0.0, restantes: Optional[int] 
 def debrief(posicion: int, zona: str = "", perdida_s: float = 0.0, caida_s: float = 0.0) -> str:
     """Resultado y UNA cosa por mejorar."""
     resultado = ("Ganaste." if posicion == 1 else
-                 f"Terminas {ordinal(posicion)}." if posicion > 1 else "Carrera terminada.")
+                 f"Terminas {dicho_puesto(posicion)['en']}." if posicion > 1 else
+                 "Carrera terminada.")
     z = _zona_hablable(zona)
     if z and 0.05 <= perdida_s:
         return f"{resultado} A mejorar: {z}, ahí pierdes {diferencia(perdida_s)} por vuelta."

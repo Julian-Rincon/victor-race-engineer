@@ -1467,8 +1467,9 @@ def _run_spotter(t: Telemetry):
 
         # ── Blue flag: they are a LAP AHEAD and approaching from behind ──
         if c_lap > t.lap and diff > 0 and gap_s < 4.0 and _can_alert("blue_flag"):
-            lapper_name = car.get("driver_name", "").split()[0] or "el líder"
-            _say(f"Bandera azul — cede a {lapper_name}, viene por detrás.", priority=1)
+            nombre = (car.get("driver_name") or "").split()
+            a_quien = f"a {nombre[0]}" if nombre else "al líder"
+            _say(f"Bandera azul — cede {a_quien}, viene por detrás.", priority=1)
 
         # ── Overlap métrico (CrewChief-style) ────────────────────────────
         cx = car.get("wx");  cz = car.get("wz")
@@ -2027,7 +2028,7 @@ def _check_proactive_alerts():
     if _prev_position > 0 and t.position > 0 and t.session == 2:
         if t.position - _prev_position >= 2 and pasa(radio.NORMAL) and _can_alert("dirty_move"):
             _pos_dicha = t.position          # que la vuelta no lo repita
-            _say(_memoria.frase("puestos", n=radio.ordinal(t.position)))
+            _say(_memoria.frase("puestos", **radio.dicho_puesto(t.position)))
     _prev_position = t.position
 
 
