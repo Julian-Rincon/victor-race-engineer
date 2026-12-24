@@ -4,6 +4,7 @@ Cada prueba reproduce uno: fallaba antes del arreglo.
 """
 from __future__ import annotations
 
+import json
 import itertools
 import re
 
@@ -267,6 +268,7 @@ def carrera(eng, spoken, monkeypatch):
     monkeypatch.setattr(eng, "_race_finished", False)
     monkeypatch.setattr(eng, "_reloj_visto", False, raising=False)
     monkeypatch.setattr(eng, "_last_session", -1)
+    monkeypatch.setattr(eng, "_vuelta_viva", -1, raising=False)
     monkeypatch.setattr(eng, "_in_corner", lambda: False)
     monkeypatch.setattr(eng._corner_map, "clear_ahead_m", lambda *a: float("inf"))
     monkeypatch.setattr(eng, "_parse_tyre_range", lambda car: (75.0, 95.0))
@@ -690,3 +692,133 @@ def correr_main(carrera, monkeypatch):
         eng.main()
         return llamadas
     return run
+
+
+# ─── 10. Nada pasa de una carrera a la siguiente ─────────────────────────────
+
+def _vivir(eng, t, **cambios):
+    """Un paquete rápido ya publicado: lo que mira la detección de reinicio."""
+    for k, v in cambios.items():
+        setattr(t, k, v)
+    eng._vigilar_reinicio(t)
+
+
+def _ensuciar(eng):
+    eng._memoria.decir("fuel", 2, eng.time.time(), 600)
+    eng._pos_dicha, eng._prev_best_lap_ms = 3, 140_000.0
+    eng._lap_history.append(eng.LapRecord(lap=7, time_ms=140_000, fuel_used=2.7, pos=3))
+    eng._gap_snapshots[5].append(1.0)
+    eng._race_finished = True
+    eng._best_splits_v6 = [40_000, 50_000, 50_000]
+
+
+def _limpio(eng):
+    return (eng._memoria.decir("fuel", 1, eng.time.time(), 600) is not None
+            and eng._pos_dicha == 0 and eng._prev_best_lap_ms == 0.0
+            and not eng._lap_history and not eng._gap_snapshots and not eng._race_finished)
+
+
+def test_reiniciar_la_carrera_borra_lo_de_la_anterior(carrera):
+    eng, t = carrera.eng, carrera.t
+    eng._reset_sector_state()
+    _vivir(eng, t, lap=8)
+    _ensuciar(eng)
+    _vivir(eng, t, lap=0)                      # el contador retrocede: salida nueva
+    assert _limpio(eng)
+    assert eng._best_sector_splits()           # misma pista y coche: sectores válidos
+
+
+def test_un_paquete_de_menu_no_es_un_reinicio(carrera):
+    eng, t = carrera.eng, carrera.t
+    _vivir(eng, t, lap=8, status=2)
+    _ensuciar(eng)
+    _vivir(eng, t, lap=0, status=3)            # pausa
+    _vivir(eng, t, lap=8, status=2)
+    assert not _limpio(eng)
+
+
+@pytest.mark.parametrize("cambio", [dict(track="monza"), dict(car="otro"),
+                                    dict(track_layout="gp")])
+def test_otra_pista_o_coche_no_arrastra_records(carrera, cambio):
+    eng = carrera.eng
+    eng._ingerir_lento(_lento())
+    _ensuciar(eng)
+    eng._ingerir_lento(_lento(**cambio))       # misma sesión
+    assert _limpio(eng) and eng._best_sector_splits() == []
+
+
+def test_cambiar_de_sesion_en_la_misma_pista_conserva_los_sectores(carrera):
+    eng = carrera.eng
+    eng._ingerir_lento(_lento(session=1))
+    _ensuciar(eng)
+    eng._ingerir_lento(_lento(session=2))
+    assert _limpio(eng) and eng._best_sector_splits()
+
+
+@pytest.mark.parametrize("cambio", [dict(lap=0), dict(lap=8, track="monza"),
+                                    dict(lap=8, car="otro"), dict(lap=8, session=1)])
+def test_el_bucle_olvida_la_vuelta_y_el_reloj_al_empezar_otra_tanda(eng, cambio):
+    base = dict(session=2, track="spa", car="gt3", last_lap_ms=150_000, best_lap_ms=140_000)
+    visto, _, _ = eng._paso_carrera(eng._Visto(), eng.Telemetry(lap=7, time_left=900, **base))
+    visto, _, _ = eng._paso_carrera(visto, eng.Telemetry(lap=7, time_left=0, **base))
+    assert visto.agotado
+    nuevo, cerrada, fin = eng._paso_carrera(
+        visto, eng.Telemetry(time_left=600_000, **{**base, **cambio}))
+    assert cerrada is None and not fin and not nuevo.agotado and nuevo.vuelta == cambio["lap"]
+
+
+def test_bucle_principal_tras_reiniciar_vuelve_a_la_vuelta_uno_y_al_debrief(correr_main, eng):
+    def lector(**cambios):
+        """Un paso en el que además publica el hilo de telemetría."""
+        def publicar():
+            eng._vigilar_reinicio(eng._current)
+            if eng._current.lap >= 1:
+                eng._race_started = True
+        return {**cambios, "publicar": publicar}
+
+    carrera_entera = [lector(lap=0, time_left=200_000), lector(lap=1, time_left=900),
+                      lector(lap=1, time_left=-500), lector(lap=2, time_left=-9_000)]
+    salida_nueva = [lector(lap=0, time_left=200_000, best_lap_ms=0.0),
+                    lector(lap=1, time_left=900, best_lap_ms=150_000),
+                    lector(lap=1, time_left=-500), lector(lap=2, time_left=-9_000)]
+    llamadas = correr_main(carrera_entera + salida_nueva)
+    assert [v for v, *_ in llamadas["vueltas"]] == [1, 2, 1, 2]
+    assert llamadas["vueltas"][2][4] == 0.0            # sin la mejor de la anterior
+    assert llamadas["debriefs"] == 2
+
+
+def test_el_hilo_de_telemetria_detecta_la_salida_repetida(carrera, monkeypatch, tmp_path):
+    """`_file_worker` de verdad leyendo paquetes rápidos de un archivo."""
+    eng = carrera.eng
+    ruta = tmp_path / "fast.json"
+    vueltas = iter([3, 4, 0])
+    reloj = [1_000_000.0]
+    paso = [0]
+
+    class Fin(BaseException):
+        pass
+
+    def publicar():
+        n = next(vueltas, None)
+        if n is None:
+            raise Fin
+        paso[0] += 1
+        ruta.write_text(json.dumps(dict(t="fast", status=2, lap=n, speed=180)))
+        eng.os.utime(ruta, (paso[0], paso[0]))
+
+    def dormir(_s):
+        reloj[0] += 1.0
+        if paso[0] == 2:
+            _ensuciar(eng)          # lo acumulado antes de repetir la salida
+        publicar()
+
+    monkeypatch.setattr(eng, "TELEM_FAST_SHM", str(ruta))
+    monkeypatch.setattr(eng, "TELEM_SLOW_SHM", str(tmp_path / "slow.json"))
+    monkeypatch.setattr(eng.time, "time", lambda: reloj[0])
+    monkeypatch.setattr(eng.time, "sleep", dormir)
+    monkeypatch.setattr(eng._corner_map, "reset", lambda *a: None)
+    monkeypatch.setattr(eng, "_current", carrera.t)
+    publicar()
+    with pytest.raises(Fin):
+        eng._file_worker()
+    assert eng._current.lap == 0 and _limpio(eng)

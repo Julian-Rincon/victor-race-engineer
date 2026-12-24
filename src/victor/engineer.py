@@ -864,13 +864,16 @@ _last_splits_v6: list = []      # splits de la última vuelta cerrada
 _best_splits_v6: list = []      # mejores sectores (vuelta ideal, min por sector)
 
 
-def _reset_sector_state() -> None:
+def _reset_sector_state(conservar_mejores: bool = False) -> None:
+    """Olvida la vuelta en curso. Los mejores sectores solo valen para la misma
+    pista y el mismo coche."""
     global _sector_seen, _sector_acc, _last_splits_v6, _best_splits_v6
     with _sector_lock:
         _sector_seen = -1
         _sector_acc = {}
         _last_splits_v6 = []
-        _best_splits_v6 = []
+        if not conservar_mejores:
+            _best_splits_v6 = []
 
 
 def _last_lap_splits() -> list:
@@ -929,6 +932,7 @@ _pre_race_done    = False      # True after pre-race briefing has been given
 _race_finished    = False      # True after debrief has fired
 _reloj_visto      = False      # en esta carrera el reloj ha corrido (es por tiempo)
 _last_session     = -1         # previous session type; used to detect session changes
+_vuelta_viva      = -1         # vueltas en el último paquete en pista (ver reinicio)
 _car_db: dict[str, dict] = {} # built at startup from AC's ui_car.json files
 
 # Crash & dirty move detection
@@ -1686,11 +1690,67 @@ def _reset_zone_state():
         _last_zone_deltas = []
 
 
-def _ingerir_lento(p: dict) -> None:
-    """Paquete lento (~1 Hz): pista, coche, sesión, reloj y nombres."""
-    global _race_started, _pre_race_done, _race_finished, _last_session, _reloj_visto, \
+def _tanda_nueva(motivo: str, pista: str, coche: str, vueltas: int,
+                 conservar_sectores: bool) -> None:
+    """Termina una tanda (otra sesión, otra pista o coche, o salida repetida):
+    guarda sus patrones de manejo y olvida todo lo que no vale para la siguiente.
+    `pista`, `coche` y `vueltas` son los de la tanda que TERMINA."""
+    global _race_started, _race_finished, _reloj_visto, _vuelta_viva, _prev_best_lap_ms, \
            _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
            _session_off_track_count, _session_lockup_count, _session_crash_count
+    # A diferencia de record_debrief (solo al final de una carrera), esto corre
+    # al terminar CUALQUIER tanda, así que práctica y hotlap también aportan.
+    if pista and coche:
+        victor_memory.record_session_patterns(
+            pista, coche, laps=vueltas,
+            off_track_count=_session_off_track_count,
+            brake_lockup_count=_session_lockup_count,
+            crash_count=_session_crash_count,
+        )
+    _session_off_track_count = 0
+    _session_lockup_count    = 0
+    _session_crash_count     = 0
+    _race_started     = False
+    _race_finished    = False
+    _reloj_visto      = False
+    _vuelta_viva      = -1
+    _prev_best_lap_ms = 0.0
+    _lap_history.clear()
+    _reset_zone_state()
+    _reset_sector_state(conservar_mejores=conservar_sectores)
+    _reset_radio()
+    with _deferred_lock:      # nada de la tanda anterior
+        _deferred_msgs.clear()
+    with _alert_times_lock:
+        _alert_times.clear()
+    # Sin esto, un flag de excursión/daño/posición de la tanda ANTERIOR
+    # sobrevivía al cambio — ej. terminar fuera de pista dejaba
+    # _was_off_track=True, y si la siguiente arrancaba también fuera
+    # (reinicio en el mismo lugar), esa excursión real quedaba sin avisar.
+    _was_off_track  = False
+    _on_track_since = 0.0
+    _prev_dmg_max   = 0.0
+    _prev_dmg_parts = (0.0, 0.0, 0.0, 0.0, 0.0)
+    _prev_position  = -1
+    print(f"[Telem] {motivo} — estado reiniciado.")
+
+
+def _vigilar_reinicio(t: Telemetry) -> None:
+    """Las vueltas completadas solo suben: si bajan en pista, es otra salida
+    (AC reinicia sin cambiar de sesión). Un reinicio antes de cerrar la primera
+    vuelta no se distingue."""
+    global _vuelta_viva
+    if not _is_live(t):
+        return
+    if t.lap < _vuelta_viva:
+        _tanda_nueva("Salida repetida", t.track, t.car, _vuelta_viva,
+                     conservar_sectores=True)
+    _vuelta_viva = t.lap
+
+
+def _ingerir_lento(p: dict) -> None:
+    """Paquete lento (~1 Hz): pista, coche, sesión, reloj y nombres."""
+    global _pre_race_done, _last_session, _reloj_visto
     with _lock:
         # Capturados ANTES de sobreescribir con el nuevo track/car
         # de abajo — si no, para cuando se detecta el cambio de
@@ -1701,6 +1761,7 @@ def _ingerir_lento(p: dict) -> None:
         ending_track = _current.track
         ending_car   = _current.car
         ending_laps  = _current.lap
+        antes = (_current.track, _current.track_layout, _current.car)
         new_session = p.get("session", _current.session)
         _current.session   = new_session
         _current.time_left = p.get("time_left", _current.time_left)
@@ -1708,6 +1769,8 @@ def _ingerir_lento(p: dict) -> None:
             _current.track        = p["track"]
             _current.track_layout = p.get("track_layout", "")
             _current.car          = p.get("car", _current.car)
+        otra_combinacion = bool(ending_track) and antes != (
+            _current.track, _current.track_layout, _current.car)
 
     raw_drivers = p.get("all_drivers", {})
     if raw_drivers:
@@ -1723,46 +1786,11 @@ def _ingerir_lento(p: dict) -> None:
                         "car": info.get("car", ""),
                     }
 
-    if new_session != _last_session and new_session >= 0:
-        # Guarda los patrones de manejo de la sesión que TERMINA
-        # (pista/coche/vueltas capturados arriba, antes de que se
-        # sobreescribieran) — a diferencia de record_debrief (solo
-        # al final de una carrera), esto corre en CUALQUIER cambio
-        # de sesión, así que práctica/hotlap también aportan.
-        if ending_track and ending_car:
-            victor_memory.record_session_patterns(
-                ending_track, ending_car, laps=ending_laps,
-                off_track_count=_session_off_track_count,
-                brake_lockup_count=_session_lockup_count,
-                crash_count=_session_crash_count,
-            )
-        _session_off_track_count = 0
-        _session_lockup_count    = 0
-        _session_crash_count     = 0
-        # Any session change: reset state
-        _pre_race_done    = False
-        _race_started     = False
-        _race_finished    = False
-        _reloj_visto      = False
-        _lap_history.clear()
-        _reset_zone_state()
-        _reset_radio()
-        with _deferred_lock:      # nada de la sesión anterior
-            _deferred_msgs.clear()
-        with _alert_times_lock:
-            _alert_times.clear()
-        # Sin esto, un flag de excursión/daño/posición de la
-        # sesión ANTERIOR sobrevivía al cambio — ej. terminar
-        # una sesión fuera de pista dejaba _was_off_track=True,
-        # y si la sesión nueva arrancaba también fuera de pista
-        # (reinicio en el mismo lugar), esa excursión real
-        # quedaba sin avisar por creer que ya se había avisado.
-        _was_off_track  = False
-        _on_track_since = 0.0
-        _prev_dmg_max   = 0.0
-        _prev_dmg_parts = (0.0, 0.0, 0.0, 0.0, 0.0)
-        _prev_position  = -1
-        print(f"[Telem] Nueva sesión: {_session_name(new_session)} — estado reiniciado.")
+    if otra_combinacion or (new_session != _last_session and new_session >= 0):
+        _tanda_nueva(f"Nueva sesión: {_session_name(new_session)}",
+                     ending_track, ending_car, ending_laps,
+                     conservar_sectores=not otra_combinacion)
+        _pre_race_done = False    # al repetir salida no; aquí toca briefing
     _last_session = new_session
     if new_session == 2 and 0 < _current.time_left < 100_000_000:
         _reloj_visto = True
@@ -1786,9 +1814,7 @@ def _registrar_vuelta(vuelta_previa: int, t: Telemetry, fuel_used: float) -> boo
 
 
 def _file_worker():
-    global _connected, _current, _race_started, _pre_race_done, _last_session, \
-           _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
-           _session_off_track_count, _session_lockup_count, _session_crash_count
+    global _connected, _current, _race_started, _zone_current, _zone_entry_t
 
     # Auto-detect source: SHM reader (/tmp/) preferred, bridge (ACEngineer dir) as fallback
     shm_seen = [0.0]
@@ -1906,6 +1932,7 @@ def _file_worker():
                             # ya la encuentra en el historial.
                             completada = _is_live(cur) and _registrar_vuelta(
                                 prev_lap, cur, max(0.0, prev_fuel - cur.fuel))
+                        _vigilar_reinicio(cur)
                         _corner.update(cur.wx, cur.wz, cur.speed, cur.brake)
                         _key = (cur.track, cur.track_layout)
                         if cur.track and _corner_map.key != _key:
@@ -2189,6 +2216,7 @@ class _Visto:
     vuelta: Optional[int] = None    # vueltas completadas la última vez
     mejor_ms: float = 0.0           # la mejor de AC antes de cerrar la siguiente
     sesion: int = -1
+    combinacion: tuple = ()         # pista, trazado y coche
     reloj_ms: float = 0.0
     agotado: bool = False           # el reloj de la carrera corrió y llegó a cero
     terminada: bool = False
@@ -2211,8 +2239,11 @@ def _paso_carrera(antes: _Visto, t: Telemetry
     que el reloj pasara de >0 a <=0, una vez. En las carreras por vueltas el
     lector no entrega ni el total ni la bandera (time_left es siempre -1), así
     que no se sabe cuándo acaban y no se adivina."""
-    if t.session != antes.sesion:
-        antes = _Visto(sesion=t.session)
+    combinacion = (t.track, t.track_layout, t.car)
+    # Otra sesión, pista o coche, o las vueltas retroceden: nada de antes cuenta.
+    if ((t.session, combinacion) != (antes.sesion, antes.combinacion)
+            or (antes.vuelta is not None and t.lap < antes.vuelta)):
+        antes = _Visto(sesion=t.session, combinacion=combinacion)
     cruce = antes.vuelta is not None and t.lap == antes.vuelta + 1
     cerrada = None
     if cruce and t.last_lap_ms > 30000:
@@ -2221,7 +2252,7 @@ def _paso_carrera(antes: _Visto, t: Telemetry
     # Con el reloj otra vez en positivo (salida nueva) deja de estar agotado.
     agotado = t.session == 2 and t.time_left <= 0 and (antes.agotado or antes.reloj_ms > 0)
     ahora = _Visto(vuelta=t.lap, mejor_ms=t.best_lap_ms, sesion=t.session,
-                   reloj_ms=t.time_left, agotado=agotado, terminada=antes.terminada or fin)
+                   combinacion=combinacion, reloj_ms=t.time_left, agotado=agotado, terminada=antes.terminada or fin)
     return ahora, cerrada, fin
 
 
