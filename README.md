@@ -228,7 +228,15 @@ Una vez corriendo, hablale empezando con **"Victor"**:
 | "modo entrenador" / "habla más" | `entrenador` | además, pérdidas por sector, proyección de vuelta y salidas de pista |
 
 El spotter y las urgencias suenan en cualquier nivel. "Dame detalles" amplía la
-última respuesta.
+última respuesta. Con "cállate" los avisos se callan, pero lo que preguntes se
+contesta igual.
+
+El resumen de fin de carrera suena solo en carreras **por tiempo**, al cruzar
+meta con el reloj ya a cero. En las carreras por vueltas no suena: el lector de
+memoria compartida no entrega el total de vueltas ni la bandera (AC sí los
+publica, en `numberOfLaps` y `flag`, pero `ac_shm_reader` aún no los escribe),
+y no se adivina. Con vuelta extra tras el reloj (`hasExtraLap`, tampoco se
+entrega) el resumen llegaría una vuelta antes.
 
 Las alertas proactivas (combustible, neumáticos, banderas, spotter) no
 necesitan que le hables — hablan solas cuando corresponde.

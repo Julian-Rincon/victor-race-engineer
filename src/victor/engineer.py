@@ -2188,6 +2188,10 @@ class _Visto:
     """Lo que el bucle recuerda entre dos miradas a la telemetría."""
     vuelta: Optional[int] = None    # vueltas completadas la última vez
     mejor_ms: float = 0.0           # la mejor de AC antes de cerrar la siguiente
+    sesion: int = -1
+    reloj_ms: float = 0.0
+    agotado: bool = False           # el reloj de la carrera corrió y llegó a cero
+    terminada: bool = False
 
 
 def _mejor_valida(*tiempos: float) -> float:
@@ -2196,14 +2200,29 @@ def _mejor_valida(*tiempos: float) -> float:
     return min((x for x in tiempos if 30_000 < x < 3_600_000), default=0.0)
 
 
-def _paso_carrera(antes: _Visto, t: Telemetry) -> tuple[_Visto, Optional[tuple[int, float, float]]]:
-    """(lo visto ahora, vuelta recién cerrada o None). La vuelta es
-    (número, tiempo, mejor que había antes). Solo cuenta un avance de una:
-    al conectar a media carrera no se anuncia una vuelta vieja."""
+def _paso_carrera(antes: _Visto, t: Telemetry
+                  ) -> tuple[_Visto, Optional[tuple[int, float, float]], bool]:
+    """(lo visto ahora, vuelta recién cerrada o None, si cayó la bandera).
+
+    La vuelta es (número, tiempo, mejor que había antes). Solo cuenta un avance
+    de una: al conectar a media carrera no se anuncia una vuelta vieja.
+
+    La bandera, solo en carreras por tiempo: el primer cruce de meta después de
+    que el reloj pasara de >0 a <=0, una vez. En las carreras por vueltas el
+    lector no entrega ni el total ni la bandera (time_left es siempre -1), así
+    que no se sabe cuándo acaban y no se adivina."""
+    if t.session != antes.sesion:
+        antes = _Visto(sesion=t.session)
+    cruce = antes.vuelta is not None and t.lap == antes.vuelta + 1
     cerrada = None
-    if antes.vuelta is not None and t.lap == antes.vuelta + 1 and t.last_lap_ms > 30000:
+    if cruce and t.last_lap_ms > 30000:
         cerrada = (t.lap, t.last_lap_ms, antes.mejor_ms)
-    return _Visto(vuelta=t.lap, mejor_ms=t.best_lap_ms), cerrada
+    fin = cruce and antes.agotado and not antes.terminada
+    # Con el reloj otra vez en positivo (salida nueva) deja de estar agotado.
+    agotado = t.session == 2 and t.time_left <= 0 and (antes.agotado or antes.reloj_ms > 0)
+    ahora = _Visto(vuelta=t.lap, mejor_ms=t.best_lap_ms, sesion=t.session,
+                   reloj_ms=t.time_left, agotado=agotado, terminada=antes.terminada or fin)
+    return ahora, cerrada, fin
 
 
 # ─── Lap announcement ────────────────────────────────────────────────────────────
@@ -2705,9 +2724,9 @@ def main():
                 threading.Thread(target=_session_briefing, args=(t,), daemon=True).start()
 
             # Lap completion
-            cerrada = None
+            cerrada, bandera = None, False
             if _connected and _is_live(t):
-                visto, cerrada = _paso_carrera(visto, t)
+                visto, cerrada, bandera = _paso_carrera(visto, t)
             if cerrada:
                 vuelta, tiempo_ms, mejor_previo = cerrada
                 with _lock:
@@ -2721,8 +2740,7 @@ def main():
                 ).start()
 
             # Race finish detection — fire debrief once
-            if (_race_started and not _race_finished and t.session == 2
-                    and t.time_left == 0 and t.lap > 1 and _connected):
+            if bandera and _race_started and not _race_finished:
                 _race_finished = True
                 with _lock:
                     laps_snap = list(_lap_history)

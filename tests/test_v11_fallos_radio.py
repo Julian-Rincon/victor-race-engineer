@@ -543,7 +543,7 @@ def _correr_vueltas(p, tiempos, sesion=2, desde=0, mejor=0, nivel="entrenador"):
         nonlocal visto
         for k, v in kw.items():
             setattr(p.t, k, v)
-        visto, cerrada = eng._paso_carrera(visto, eng.replace(p.t))
+        visto, cerrada, _fin = eng._paso_carrera(visto, eng.replace(p.t))
         return cerrada
 
     p.t.session = sesion
@@ -578,8 +578,8 @@ def test_record_solo_contra_la_mejor_de_verdad_aunque_victor_llegue_tarde(carrer
 
 
 def test_conectar_a_media_carrera_no_anuncia_una_vuelta_vieja(eng):
-    visto, cerrada = eng._paso_carrera(eng._Visto(), eng.Telemetry(lap=0))
-    visto, cerrada = eng._paso_carrera(visto, eng.Telemetry(lap=6, last_lap_ms=150_000))
+    visto, cerrada, _ = eng._paso_carrera(eng._Visto(), eng.Telemetry(lap=0))
+    visto, cerrada, _ = eng._paso_carrera(visto, eng.Telemetry(lap=6, last_lap_ms=150_000))
     assert cerrada is None
 
 
@@ -597,3 +597,96 @@ def test_el_historial_guarda_la_primera_vuelta_con_su_numero(eng):
     assert [(r.lap, r.time_ms) for r in eng._lap_history] == [(1, 140_000), (2, 145_000)]
     assert not eng._registrar_vuelta(2, t2, 2.7)          # misma vuelta
     assert not eng._registrar_vuelta(0, eng.Telemetry(lap=7, last_lap_ms=1e5), 2.7)
+
+
+# ─── 4. El debrief suena al cruzar meta con el reloj agotado ─────────────────
+
+def _finales(eng, miradas, sesion=2):
+    """Índices de las miradas (vuelta, time_left[, sesión]) en que hay bandera."""
+    visto, out = eng._Visto(), []
+    for i, (vuelta, reloj, *resto) in enumerate(miradas):
+        t = eng.Telemetry(lap=vuelta, time_left=reloj, session=resto[0] if resto else sesion,
+                          last_lap_ms=150_000)
+        visto, _cerrada, fin = eng._paso_carrera(visto, t)
+        if fin:
+            out.append(i)
+    return out
+
+
+@pytest.mark.parametrize("agotado", [0, -1, -1_830])
+def test_bandera_en_el_primer_cruce_tras_agotarse_el_reloj(eng, agotado):
+    miradas = [(6, 90_000), (7, 40_000), (7, 800), (7, agotado), (7, agotado - 5),
+               (8, -30_000), (8, -31_000), (9, -180_000)]
+    assert _finales(eng, miradas) == [5]                  # una sola vez
+
+
+def test_sin_bandera_por_vueltas_ni_fuera_de_carrera(eng):
+    assert _finales(eng, [(1, -1), (2, -1), (3, -1)]) == []
+    assert _finales(eng, [(1, 500), (1, 0), (2, 0)], sesion=1) == []
+    # Clasificación por tiempo y después carrera por vueltas: no arrastra el reloj.
+    assert _finales(eng, [(3, 500, 1), (0, -1, 2), (1, -1, 2), (2, -1, 2)]) == []
+
+
+def test_bucle_principal_lanza_el_debrief(correr_main):
+    llamadas = correr_main([
+        dict(lap=0, time_left=400_000), dict(lap=1, time_left=250_000),
+        dict(lap=2, time_left=100_000), dict(lap=2, time_left=-1_200),
+        dict(lap=3, time_left=-40_000), dict(lap=3, time_left=-41_000),
+    ])
+    assert [v for v, *_ in llamadas["vueltas"]] == [1, 2, 3]
+    assert llamadas["debriefs"] == 1
+
+
+@pytest.fixture
+def correr_main(carrera, monkeypatch):
+    """Ejecuta `main()` de verdad sin hilos de fondo, audio ni modelos: cada
+    vuelta del bucle ve la siguiente telemetría del guion."""
+    eng = carrera.eng
+
+    def run(guion):
+        llamadas = {"vueltas": [], "debriefs": 0}
+        pasos = iter(guion)
+
+        class Hilo:
+            def __init__(self, target=None, args=(), **kw):
+                self.target, self.args = target, args
+
+            def start(self):
+                if self.target is eng._announce_lap:
+                    llamadas["vueltas"].append(self.args)
+                elif self.target is eng._post_race_debrief:
+                    llamadas["debriefs"] += 1
+
+        def dormir(_s):
+            paso = next(pasos, None)
+            if paso is None:
+                raise KeyboardInterrupt
+            for k, v in paso.items():
+                if callable(v):
+                    v()
+                else:
+                    setattr(eng._current, k, v)
+
+        eng._current = carrera.t
+        carrera.t.status, carrera.t.speed, carrera.t.lap = 2, 180, 0
+        carrera.t.last_lap_ms, carrera.t.best_lap_ms = 150_000, 150_000
+        monkeypatch.setattr(eng.threading, "Thread", Hilo)
+        monkeypatch.setattr(eng.time, "sleep", dormir)
+        monkeypatch.setattr(eng, "_race_started", True)
+        monkeypatch.setattr(eng, "_pre_race_done", True)
+        monkeypatch.setattr(eng, "_car_db", eng._car_db)     # main() lo reasigna
+        monkeypatch.setattr(eng, "_build_car_db", lambda: {})
+        monkeypatch.setattr(eng, "_load_piper", lambda: None)
+        monkeypatch.setattr(eng, "_say", lambda *a, **k: None)
+        monkeypatch.setattr(eng, "_check_proactive_alerts", lambda: None)
+        monkeypatch.setattr(eng.cfg, "LOCAL_LLM_MODEL", "")
+        monkeypatch.setattr(eng.victor_brain, "preload_local_stt", lambda: None)
+        monkeypatch.setattr(eng._ducker, "restore", lambda: None)
+        monkeypatch.setattr(eng._tts_pq, "put", lambda item: None)
+        import atexit
+        import signal
+        monkeypatch.setattr(atexit, "register", lambda *a, **k: None)
+        monkeypatch.setattr(signal, "signal", lambda *a: None)
+        eng.main()
+        return llamadas
+    return run
