@@ -801,6 +801,7 @@ class Telemetry:
     vx: Optional[float] = None; vz: Optional[float] = None
     cars_data: list = field(default_factory=list)
     time_left: float = 0.0
+    reloj_leido: float = 0.0     # cuándo se escribió ese time_left
     updated: float = 0.0
     # v6: estado del juego (0=OFF 1=REPLAY 2=LIVE 3=PAUSE). Default LIVE para
     # compatibilidad con el bridge, que no lo reporta.
@@ -1061,14 +1062,64 @@ def _zone_label_for(track: str, zone_idx: int) -> str:
 
 
 def _ref_lap_ms(t: Telemetry) -> float:
-    return t.best_lap_ms if t.best_lap_ms > 30000 else t.last_lap_ms
+    return _mejor_valida(t.best_lap_ms) or _mejor_valida(t.last_lap_ms)
+
+
+def _restante_ms(t: Telemetry, ahora: float) -> float:
+    """El reloj llega una vez por segundo: se le descuenta lo que lleva escrito."""
+    if t.time_left > 0 and t.reloj_leido:
+        return t.time_left - max(0.0, ahora - t.reloj_leido) * 1000.0
+    return t.time_left
+
+
+# ─── El final de una carrera por tiempo (puro) ──────────────────────────────
+
+@dataclass(frozen=True)
+class _Final:
+    """El reloj a cero no es la meta: la bandera cae cuando cruza el líder."""
+    vuelta: Optional[int] = None      # las suyas, la última vez
+    lider_al_cero: Optional[int] = None
+    lider_en_meta: bool = False       # el líder ya cruzó con el reloj agotado
+    en_meta: bool = False             # él también: se acabó de verdad
+
+
+def _lider(t: Telemetry) -> Optional[dict]:
+    """El primero, si no es él (`cars_data` no lo incluye)."""
+    return next((c for c in t.cars_data if c.get("race_pos") == 1), None)
+
+
+def _paso_final(antes: _Final, t: Telemetry, restante_ms: float) -> _Final:
+    if t.session != 2 or restante_ms > 0:
+        return _Final(vuelta=t.lap)
+    lider = _lider(t)
+    al_cero, en_meta_lider = antes.lider_al_cero, antes.lider_en_meta
+    if lider and t.position > 1:
+        if al_cero is None:
+            al_cero = lider.get("lap", 0)
+        en_meta_lider = en_meta_lider or lider.get("lap", 0) > al_cero
+    cruce = antes.vuelta is not None and t.lap == antes.vuelta + 1
+    return _Final(vuelta=t.lap, lider_al_cero=al_cero, lider_en_meta=en_meta_lider,
+                  en_meta=antes.en_meta or (cruce and (t.position <= 1 or en_meta_lider)))
+
+
+_final = _Final()
+
+
+def _vigilar_final(t: Telemetry, ahora: float) -> None:
+    global _final
+    if _is_live(t) and _reloj_visto:
+        _final = _paso_final(_final, t, _restante_ms(t, ahora))
 
 
 def _faltan_vueltas(t: Telemetry) -> Optional[int]:
     # Por debajo de -1 solo puede ser un reloj agotado (-1 es «sin límite»).
+    lider = _lider(t)
     return radio.vueltas_restantes(t.session, t.time_left, _ref_lap_ms(t),
                                    t.spline if 0.0 < t.spline < 1.0 else 0.0,
-                                   por_tiempo=_reloj_visto or t.time_left < -1)
+                                   por_tiempo=_reloj_visto or t.time_left < -1,
+                                   lider=lider.get("spline") if lider else None,
+                                   lider_en_meta=_final.lider_en_meta,
+                                   primero=t.position <= 1)
 
 
 def _rival_en(t: Telemetry, pos: int, delante: bool, al_cruzar: bool) -> Optional["radio.Rival"]:
@@ -1697,7 +1748,7 @@ def _tanda_nueva(motivo: str, pista: str, coche: str, vueltas: int,
     `pista`, `coche` y `vueltas` son los de la tanda que TERMINA."""
     global _race_started, _race_finished, _reloj_visto, _vuelta_viva, _prev_best_lap_ms, \
            _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
-           _session_off_track_count, _session_lockup_count, _session_crash_count
+           _session_off_track_count, _session_lockup_count, _session_crash_count, _final
     # A diferencia de record_debrief (solo al final de una carrera), esto corre
     # al terminar CUALQUIER tanda, así que práctica y hotlap también aportan.
     if pista and coche:
@@ -1715,6 +1766,7 @@ def _tanda_nueva(motivo: str, pista: str, coche: str, vueltas: int,
     _reloj_visto      = False
     _vuelta_viva      = -1
     _prev_best_lap_ms = 0.0
+    _final            = _Final()
     _lap_history.clear()
     _reset_zone_state()
     _reset_sector_state(conservar_mejores=conservar_sectores)
@@ -1748,7 +1800,7 @@ def _vigilar_reinicio(t: Telemetry) -> None:
     _vuelta_viva = t.lap
 
 
-def _ingerir_lento(p: dict) -> None:
+def _ingerir_lento(p: dict, escrito: Optional[float] = None) -> None:
     """Paquete lento (~1 Hz): pista, coche, sesión, reloj y nombres."""
     global _pre_race_done, _last_session, _reloj_visto
     with _lock:
@@ -1764,7 +1816,9 @@ def _ingerir_lento(p: dict) -> None:
         antes = (_current.track, _current.track_layout, _current.car)
         new_session = p.get("session", _current.session)
         _current.session   = new_session
-        _current.time_left = p.get("time_left", _current.time_left)
+        if "time_left" in p:
+            _current.time_left   = p["time_left"]
+            _current.reloj_leido = escrito or time.time()
         if p.get("track"):
             _current.track        = p["track"]
             _current.track_layout = p.get("track_layout", "")
@@ -1865,7 +1919,7 @@ def _file_worker():
                     last_slow_mtime = mtime
                     p = _read_json_file(slow_path)
                     if p and p.get("t") == "slow":
-                        _ingerir_lento(p)
+                        _ingerir_lento(p, mtime)
             except Exception:
                 pass
 
@@ -1920,6 +1974,7 @@ def _file_worker():
                                 vx=p.get("vx"), vz=p.get("vz"),
                                 cars_data=p.get("cars_data", []),
                                 time_left=_current.time_left,
+                                reloj_leido=_current.reloj_leido,
                                 updated=time.time(),
                                 tyres_out=p.get("tyres_out", 0),
                                 brake=p.get("brake", 0.0),
@@ -1933,6 +1988,7 @@ def _file_worker():
                             completada = _is_live(cur) and _registrar_vuelta(
                                 prev_lap, cur, max(0.0, prev_fuel - cur.fuel))
                         _vigilar_reinicio(cur)
+                        _vigilar_final(cur, now_t)
                         _corner.update(cur.wx, cur.wz, cur.speed, cur.brake)
                         _key = (cur.track, cur.track_layout)
                         if cur.track and _corner_map.key != _key:
@@ -2151,7 +2207,9 @@ def _check_proactive_alerts():
 
     # Seguridad primero; todo sale de la telemetría, sin LLM.
     _check_damage_alert(t)
-    if not _race_finished:          # tras la bandera ya no hay nada que ahorrar
+    # Tras la bandera no hay nada que ahorrar. Sin ir primero, el resumen puede
+    # haber sonado con el líder todavía en su vuelta: ahí aún queda carrera.
+    if not (_race_finished and (_final.en_meta or _final.lider_al_cero is None)):
         _avisar(radio.aviso_combustible(_memoria, t.fuel_laps, _faltan_vueltas(t), ahora, pasa))
     temps = (t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr)
     _avisar(radio.aviso_gomas(_memoria, temps, *_parse_tyre_range(t.car), ahora, pasa))
@@ -2174,7 +2232,7 @@ def _project_lap_time():
     """Called when crossing zone 10 (~50%) and zone 15 (~75%). Projects final lap time."""
     with _lock:
         t = _current
-    if (_nivel_radio != "entrenador" or t.best_lap_ms < 30000
+    if (_nivel_radio != "entrenador" or not _mejor_valida(t.best_lap_ms)
             or not _is_timed_session(t.session)):
         return
     with _zone_lock:
@@ -2228,7 +2286,7 @@ def _mejor_valida(*tiempos: float) -> float:
     return min((x for x in tiempos if 30_000 < x < 3_600_000), default=0.0)
 
 
-def _paso_carrera(antes: _Visto, t: Telemetry
+def _paso_carrera(antes: _Visto, t: Telemetry, ahora_s: float = 0.0
                   ) -> tuple[_Visto, Optional[tuple[int, float, float]], bool]:
     """(lo visto ahora, vuelta recién cerrada o None, si cayó la bandera).
 
@@ -2250,7 +2308,8 @@ def _paso_carrera(antes: _Visto, t: Telemetry
         cerrada = (t.lap, t.last_lap_ms, antes.mejor_ms)
     fin = cruce and antes.agotado and not antes.terminada
     # Con el reloj otra vez en positivo (salida nueva) deja de estar agotado.
-    agotado = t.session == 2 and t.time_left <= 0 and (antes.agotado or antes.reloj_ms > 0)
+    agotado = (t.session == 2 and _restante_ms(t, ahora_s) <= 0
+               and (antes.agotado or antes.reloj_ms > 0))
     ahora = _Visto(vuelta=t.lap, mejor_ms=t.best_lap_ms, sesion=t.session,
                    combinacion=combinacion, reloj_ms=t.time_left, agotado=agotado, terminada=antes.terminada or fin)
     return ahora, cerrada, fin
@@ -2262,7 +2321,7 @@ _prev_best_lap_ms = 0.0
 
 
 def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int,
-                  mejor_previo_ms: float = 0.0):
+                  mejor_previo_ms: float = 0.0, mejor_ac_ms: float = 0.0):
     """Fin de vuelta sin LLM y solo si hay algo que decir."""
     if time_ms < 30000:
         return
@@ -2278,8 +2337,11 @@ def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int,
         _prev_best_lap_ms = 0.0
     # La referencia es la mejor de verdad: la de AC antes de este cruce (Victor
     # puede haber llegado tarde) o la mejor que él haya visto.
-    previo = _mejor_valida(_prev_best_lap_ms, mejor_previo_ms)
-    _prev_best_lap_ms = _mejor_valida(previo, time_ms)
+    previo = _mejor_valida(mejor_previo_ms) or _prev_best_lap_ms
+    # Si tras cruzar la mejor de AC es peor que esta vuelta, no se la contó
+    # (un corte): ni es récord ni sirve de referencia.
+    anulada = _mejor_valida(mejor_ac_ms) > time_ms
+    _prev_best_lap_ms = previo if anulada else _mejor_valida(previo, time_ms)
 
     deltas = None
     if len(t.last_splits) == len(t.best_splits) == 3:
@@ -2292,7 +2354,8 @@ def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int,
 
     delante, detras = _rivales(t, al_cruzar=True)
     candidatos = radio.fin_de_vuelta(
-        sesion=t.session, vuelta=lap_num, tiempo_ms=time_ms, mejor_previo_ms=previo,
+        sesion=t.session, vuelta=lap_num, tiempo_ms=time_ms,
+        mejor_previo_ms=0.0 if anulada else previo,
         mejor_ms=previo, posicion=pos, posicion_dicha=_pos_dicha,
         rivales=[r for r in (delante, detras) if r], deltas=deltas,
         deltas_previos=_deltas_previos, tiempos=tiempos, nivel=_nivel_radio,
@@ -2757,7 +2820,7 @@ def main():
             # Lap completion
             cerrada, bandera = None, False
             if _connected and _is_live(t):
-                visto, cerrada, bandera = _paso_carrera(visto, t)
+                visto, cerrada, bandera = _paso_carrera(visto, t, time.time())
             if cerrada:
                 vuelta, tiempo_ms, mejor_previo = cerrada
                 with _lock:
@@ -2766,7 +2829,7 @@ def main():
                 threading.Thread(
                     target=_announce_lap,
                     args=(vuelta, tiempo_ms, rec.fuel_used if rec else 0.0, t.position,
-                          mejor_previo),
+                          mejor_previo, t.best_lap_ms),
                     daemon=True,
                 ).start()
 

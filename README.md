@@ -232,11 +232,15 @@ El spotter y las urgencias suenan en cualquier nivel. "Dame detalles" amplía la
 contesta igual.
 
 El resumen de fin de carrera suena solo en carreras **por tiempo**, al cruzar
-meta con el reloj ya a cero. En las carreras por vueltas no suena: el lector de
-memoria compartida no entrega el total de vueltas ni la bandera (AC sí los
-publica, en `numberOfLaps` y `flag`, pero `ac_shm_reader` aún no los escribe),
-y no se adivina. Con vuelta extra tras el reloj (`hasExtraLap`, tampoco se
-entrega) el resumen llegaría una vuelta antes.
+meta con el reloj ya a cero. Si no vas primero y el líder aún no ha llegado, o
+si hay vuelta extra (`hasExtraLap`, que no se entrega), suena una vuelta antes.
+En las carreras por vueltas no suena: el lector de memoria compartida no entrega
+el total de vueltas ni la bandera (AC sí los publica, en `numberOfLaps` y `flag`,
+pero `ac_shm_reader` aún no los escribe), y no se adivina.
+
+El combustible para llegar sí tiene en cuenta al líder (la bandera cae cuando
+cruza él). Eso necesita los datos de rivales; sin ellos se cuenta hasta tu
+propio cruce.
 
 Las alertas proactivas (combustible, neumáticos, banderas, spotter) no
 necesitan que le hables — hablan solas cuando corresponde.

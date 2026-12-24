@@ -784,6 +784,7 @@ def test_bucle_principal_tras_reiniciar_vuelve_a_la_vuelta_uno_y_al_debrief(corr
     llamadas = correr_main(carrera_entera + salida_nueva)
     assert [v for v, *_ in llamadas["vueltas"]] == [1, 2, 1, 2]
     assert llamadas["vueltas"][2][4] == 0.0            # sin la mejor de la anterior
+    assert llamadas["vueltas"][2][5] == 150_000        # y la de AC tras el cruce
     assert llamadas["debriefs"] == 2
 
 
@@ -822,3 +823,161 @@ def test_el_hilo_de_telemetria_detecta_la_salida_repetida(carrera, monkeypatch, 
     with pytest.raises(Fin):
         eng._file_worker()
     assert eng._current.lap == 0 and _limpio(eng)
+
+
+# ─── Revisión: el reloj a cero no es la meta si no va líder ──────────────────
+
+def _final(carrera, *, lider_vueltas=None, lider_spline=0.0, **mio):
+    """Un paquete en pista, como lo ve el hilo de telemetría."""
+    eng, t = carrera.eng, carrera.t
+    for k, v in mio.items():
+        setattr(t, k, v)
+    t.cars_data = [] if lider_vueltas is None else [
+        {"idx": 1, "race_pos": 1, "lap": lider_vueltas, "spline": lider_spline}]
+    eng._vigilar_final(t, eng.time.time())
+    return eng._faltan_vueltas(t)
+
+
+def test_si_cruza_antes_que_el_lider_le_queda_otra_vuelta(carrera):
+    carrera.eng._reloj_visto = True
+    # P5, reloj agotado; el líder va por detrás en la pista: yo cruzo primero.
+    faltan = _final(carrera, position=5, time_left=-2000, spline=0.6,
+                    lider_vueltas=8, lider_spline=0.2)
+    assert faltan == pytest.approx(1.4)
+
+
+def test_si_el_lider_va_delante_en_la_pista_solo_queda_esta(carrera):
+    carrera.eng._reloj_visto = True
+    faltan = _final(carrera, position=5, time_left=-2000, spline=0.6,
+                    lider_vueltas=8, lider_spline=0.9)
+    assert faltan == pytest.approx(0.4)
+
+
+def test_con_el_lider_ya_en_meta_solo_queda_esta(carrera):
+    carrera.eng._reloj_visto = True
+    _final(carrera, position=5, time_left=-2000, spline=0.5, lider_vueltas=8, lider_spline=0.9)
+    faltan = _final(carrera, position=5, time_left=-9000, spline=0.6,
+                    lider_vueltas=9, lider_spline=0.05)
+    assert faltan == pytest.approx(0.4)
+
+
+def test_antes_de_agotarse_tambien_manda_el_lider(carrera):
+    carrera.eng._reloj_visto = True
+    # Quedan 5 s: el líder no llega a meta antes, así que su bandera cae tras mi cruce.
+    faltan = _final(carrera, position=5, time_left=5000, spline=0.6,
+                    lider_vueltas=8, lider_spline=0.2)
+    assert faltan == pytest.approx(1.4)
+
+
+def test_sin_datos_del_lider_se_cuenta_hasta_su_propio_cruce(carrera):
+    carrera.eng._reloj_visto = True
+    assert _final(carrera, position=5, time_left=-2000, spline=0.6) == pytest.approx(0.4)
+    assert _final(carrera, position=1, time_left=-2000, spline=0.6) == pytest.approx(0.4)
+
+
+def test_el_resumen_adelantado_no_calla_el_combustible(carrera):
+    eng = carrera.eng
+    eng._reloj_visto = True
+    eng._race_finished = True          # sonó al cruzar, pero el líder no ha llegado
+    _final(carrera, position=5, time_left=-2000, spline=0.99, lider_vueltas=8, lider_spline=0.3)
+    _final(carrera, position=5, time_left=-9000, spline=0.02, lap=9,
+           lider_vueltas=8, lider_spline=0.4)
+    carrera.t.fuel, carrera.t.fuel_laps = 2.0, 0.7
+    eng._check_proactive_alerts()
+    assert any(x in eng.radio.FRASES["combustible_critico"] for x in carrera.dicho())
+
+
+def test_tras_la_bandera_de_verdad_no_se_pide_combustible(carrera):
+    eng = carrera.eng
+    eng._reloj_visto = True
+    eng._race_finished = True
+    _final(carrera, position=5, time_left=-2000, spline=0.9, lider_vueltas=8, lider_spline=0.95)
+    _final(carrera, position=5, time_left=-9000, spline=0.02, lap=9,
+           lider_vueltas=9, lider_spline=0.1)
+    carrera.t.fuel, carrera.t.fuel_laps = 2.0, 0.3
+    eng._check_proactive_alerts()
+    assert carrera.dicho() == []
+
+
+# ─── Revisión: una vuelta que AC no cuenta no es récord ni referencia ────────
+
+def test_una_vuelta_anulada_no_es_record_ni_tapa_el_siguiente(carrera):
+    eng, t = carrera.eng, carrera.t
+    t.session = 3
+
+    def cerrar(n, ms, previo_ac, ahora_ac):
+        t.lap, t.last_lap_ms, t.best_lap_ms = n, ms, ahora_ac
+        del carrera.spoken[:]
+        eng._announce_lap(n, ms, 2.7, 1, previo_ac, ahora_ac)
+        return " ".join(carrera.dicho())
+
+    cerrar(2, 100_000, 0.0, 100_000)
+    anulada = cerrar(3, 90_000, 100_000, 100_000)       # AC sigue con la de 100
+    buena = cerrar(4, 95_000, 100_000, 95_000)
+    records = [r.format(t="").split(".")[0].strip(" ,:") for r in eng.radio._RECORD]
+    es_record = lambda frase: any(r and r.lower() in frase.lower() for r in records)
+    assert not es_record(anulada) and es_record(buena)
+
+
+# ─── Revisión: «sin vuelta todavía» como número enorme ───────────────────────
+
+def test_el_numero_enorme_no_es_una_vuelta_de_referencia(carrera):
+    eng, t = carrera.eng, carrera.t
+    t.best_lap_ms, t.last_lap_ms = 2_147_483_647, 100_000
+    t.time_left, t.spline = 600_000, 0.5
+    assert eng._ref_lap_ms(t) == 100_000
+    assert eng._faltan_vueltas(t) > 6
+
+
+# ─── Revisión: cruzar justo cuando el reloj llega a cero ─────────────────────
+
+def test_cruzar_antes_de_que_llegue_el_paquete_del_reloj_tambien_cuenta(eng):
+    base = dict(session=2, track="spa", car="gt3", last_lap_ms=150_000)
+    antes = eng.Telemetry(lap=7, time_left=700, reloj_leido=1000.0, **base)
+    visto, _, _ = eng._paso_carrera(eng._Visto(), antes, 1000.1)
+    visto, _, _ = eng._paso_carrera(visto, antes, 1000.9)          # ya son -200 ms
+    despues = eng.Telemetry(lap=8, time_left=700, reloj_leido=1000.0, **base)
+    _, _, fin = eng._paso_carrera(visto, despues, 1001.0)
+    assert fin
+
+
+def test_el_paquete_lento_anota_cuando_se_escribio_el_reloj(carrera):
+    eng = carrera.eng
+    eng._ingerir_lento(_lento(time_left=700), 1234.5)
+    assert eng._current.reloj_leido == 1234.5
+
+
+def test_el_hilo_de_telemetria_sigue_al_lider_al_agotarse_el_reloj(carrera, monkeypatch, tmp_path):
+    eng = carrera.eng
+    ruta = tmp_path / "fast.json"
+    reloj = [1_000_000.0]
+    paso = [0]
+
+    class Fin(BaseException):
+        pass
+
+    def publicar():
+        if paso[0]:
+            raise Fin
+        paso[0] = 1
+        lider = {"idx": 1, "race_pos": 1, "lap": 12, "spline": 0.3}
+        ruta.write_text(json.dumps(dict(t="fast", status=2, lap=11, position=5, speed=180,
+                                        cars_data=[lider])))
+
+    def dormir(_s):
+        reloj[0] += 1.0
+        publicar()
+
+    carrera.t.time_left = -2000
+    monkeypatch.setattr(eng, "_reloj_visto", True)
+    monkeypatch.setattr(eng, "_final", eng._Final())
+    monkeypatch.setattr(eng, "TELEM_FAST_SHM", str(ruta))
+    monkeypatch.setattr(eng, "TELEM_SLOW_SHM", str(tmp_path / "slow.json"))
+    monkeypatch.setattr(eng.time, "time", lambda: reloj[0])
+    monkeypatch.setattr(eng.time, "sleep", dormir)
+    monkeypatch.setattr(eng._corner_map, "reset", lambda *a: None)
+    monkeypatch.setattr(eng, "_current", carrera.t)
+    publicar()
+    with pytest.raises(Fin):
+        eng._file_worker()
+    assert eng._final.lider_al_cero == 12

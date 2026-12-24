@@ -367,19 +367,35 @@ def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str
 
 def vueltas_restantes(sesion: int, time_left_ms: float, ref_vuelta_ms: float,
                       avance: float = 0.0,
-                      por_tiempo: Optional[bool] = None) -> Optional[float]:
+                      por_tiempo: Optional[bool] = None,
+                      lider: Optional[float] = None,
+                      lider_en_meta: bool = False,
+                      primero: bool = True) -> Optional[float]:
     """Vueltas que faltan hasta meta en una carrera por tiempo; con el reloj a
     cero o en negativo, lo que quede de esta. None si no se puede saber (carrera
     por vueltas: AC no manda el total y no se inventa). `por_tiempo` dice si se
     ha visto correr el reloj; sin saberlo, el -1 del lector significa «por
-    vueltas»."""
+    vueltas».
+
+    La bandera cae cuando cruza el LÍDER con el reloj agotado. Sin ir primero,
+    `lider` es su posición en la pista (0-1) y `lider_en_meta` dice que ya la
+    tomó. Sin datos suyos se cuenta solo hasta su propio cruce: suponer otra
+    vuelta devolvería el «box» falso del final."""
     if sesion != 2 or ref_vuelta_ms < 30_000 or not time_left_ms < 100_000_000:
         return None
     if time_left_ms <= 0 and (por_tiempo is False or (por_tiempo is None and time_left_ms == -1)):
         return None
     # `avance`: fracción ya recorrida de esta vuelta (spline). La bandera cae al
     # cruzar meta después de agotarse el reloj.
-    total = int(avance + max(0.0, time_left_ms) / ref_vuelta_ms) + 1
+    reloj = max(0.0, time_left_ms) / ref_vuelta_ms     # en vueltas
+    total = int(avance + reloj) + 1
+    if not primero and reloj < 1.0:
+        if lider_en_meta:
+            total = 1
+        elif lider is not None:
+            hasta_meta = 1.0 - lider
+            bandera = hasta_meta + max(0, math.ceil(reloj - hasta_meta))
+            total = max(0, math.ceil(bandera - (1.0 - avance))) + 1
     return total - avance if avance else total
 
 
