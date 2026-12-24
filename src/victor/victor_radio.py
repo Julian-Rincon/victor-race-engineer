@@ -248,7 +248,7 @@ FRASES: dict[str, tuple[str, ...]] = {
     "gomas_frias": ("{sujeto}, dos vueltas con calma.", "{sujeto}. Sube el ritmo poco a poco."),
     "gomas_ok": ("Gomas bien otra vez.", "Temperatura de gomas bien."),
     "desgaste": ("Gomas muy gastadas. Piensa en la parada.", "Quedan pocas gomas. Planea boxes."),
-    "dano_box_choque": ("¡Hostia! Daño fuerte. A boxes.", "Daño grave, Julian. Box, box.",
+    "dano_box_choque": ("¡Hostia! Daño fuerte. A boxes.", "Daño grave, Julián. Box, box.",
                         "¡Uf! Daño fuerte. A boxes."),
     "dano_box": ("Daño fuerte. A boxes.", "El coche está mal. Box."),
     "dano_seguir_choque": ("Golpe {zona}. Puedes seguir.", "¡Uf! Golpe {zona}. Puedes seguir."),
@@ -472,7 +472,7 @@ def aviso_bloqueo(m: Memoria, rueda: str, ahora: float,
 
 # ─── Fin de vuelta ───────────────────────────────────────────────────────────
 
-_RECORD = ("Mejor vuelta. {t}.", "¡Récord, Julian! {t}.", "Vuelta rápida. {t}.")
+_RECORD = ("Mejor vuelta. {t}.", "¡Récord, Julián! {t}.", "Vuelta rápida. {t}.")
 _CAMBIO_RIVAL_S = 0.3
 _RIVAL_RELEVANTE_S = 5.0
 
@@ -500,7 +500,7 @@ def _peor_sector(deltas) -> Optional[tuple[int, float]]:
 def fin_de_vuelta(*, sesion: int, vuelta: int, tiempo_ms: float, mejor_previo_ms: float,
                   mejor_ms: float, posicion: int, posicion_dicha: int, rivales: list[Rival],
                   deltas, deltas_previos, tiempos: list[float], nivel: str,
-                  cada: int) -> list[Aviso]:
+                  cada: int, zona: Optional[tuple[str, float]] = None) -> list[Aviso]:
     """Candidatos al cruzar meta, del más útil al menos. Se dice UNO como mucho;
     lista vacía = silencio. Nunca consumo, temperaturas ni consejos genéricos."""
     if tiempo_ms < 30_000:
@@ -538,6 +538,10 @@ def fin_de_vuelta(*, sesion: int, vuelta: int, tiempo_ms: float, mejor_previo_ms
         if umbral <= perdida <= 3.0 and (repetido or nivel == "entrenador"):
             out.append(Aviso(NORMAL, f"Pierdes {diferencia(perdida)} en el {numero(i + 1)}.",
                              f"sector-{i + 1}", 2 if perdida >= 0.6 else 1))
+
+    if zona and nivel == "entrenador" and _zona_hablable(zona[0]) and zona[1] <= 3.0:
+        out.append(Aviso(NORMAL, f"Pierdes {diferencia(zona[1])} en {_zona_hablable(zona[0])}.",
+                         "sector-zona"))
 
     ult = [x for x in tiempos[-4:] if x > 0]
     if len(ult) == 4 and all(b > a for a, b in zip(ult, ult[1:])) and ult[-1] - ult[0] >= 600:
@@ -866,7 +870,7 @@ def debrief(posicion: int, zona: str = "", perdida_s: float = 0.0, caida_s: floa
         return f"{resultado} A mejorar: {z}, ahí pierdes {diferencia(perdida_s)} por vuelta."
     if caida_s >= 0.5:
         return f"{resultado} A mejorar: la constancia, caíste {diferencia(caida_s)} al final."
-    return f"{resultado} Buena carrera{', Julian' if posicion == 1 else ''}."
+    return f"{resultado} Buena carrera{', Julián' if posicion == 1 else ''}."
 
 
 # ─── Comandos de voz sobre la radio ──────────────────────────────────────────

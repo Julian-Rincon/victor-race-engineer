@@ -126,6 +126,14 @@ LOCAL_LLM_MODEL   = get_key("LOCAL_LLM_MODEL", "")
 LOCAL_LLM_URL     = get_key("LOCAL_LLM_URL", "http://127.0.0.1:11434").rstrip("/")
 LOCAL_LLM_THREADS = int(get_key("LOCAL_LLM_THREADS", "6") or 6)
 
+# Radio: cuánto habla (importante | normal | entrenador; también por voz) y
+# cada cuántas vueltas normales dice el tiempo en práctica/carrera (0 = nunca).
+RADIO_LEVEL = get_key("RADIO_LEVEL", "normal").lower()
+if RADIO_LEVEL not in ("importante", "normal", "entrenador"):
+    RADIO_LEVEL = "normal"
+_cada = get_key("LAP_TIME_EVERY", "3")
+LAP_TIME_EVERY = int(_cada) if _cada.isdigit() else 3
+
 # Audio ducking: volumen relativo del juego mientras Victor habla (1.0 = off).
 DUCK_LEVEL = float(get_key("DUCK_LEVEL", "0.35") or 0.35)
 DUCK_APPS  = tuple(a.strip() for a in get_key("DUCK_APPS", "").split(",") if a.strip())

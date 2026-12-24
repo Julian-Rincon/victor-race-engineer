@@ -107,7 +107,7 @@ def test_tyre_overheat_speaks_temperature_alert(victor, no_groq, spoken):
     victor._current.tyre_fr = victor._current.tyre_rl = victor._current.tyre_rr = 85.0
     victor._car_db[""] = {"name": "GT3", "class": "GT3", "tags": ["gt3"]}
     victor._check_proactive_alerts()
-    assert any(("sobrecalentamiento" in t.lower() or "temperatura" in t.lower())
+    assert any(("al límite" in t.lower() or "caliente" in t.lower())
                for t in _texts(spoken)), _texts(spoken)
 
 
@@ -125,8 +125,7 @@ def test_tyre_warn_fires_above_range_hi(victor, spoken):
     victor._current.tyre_fl = 97.0  # entre hi=95 y hi+10=105 -> warn
     victor._current.tyre_fr = victor._current.tyre_rl = victor._current.tyre_rr = 80.0
     victor._check_proactive_alerts()
-    assert any(("fuera del rango" in t.lower() or "temperatura" in t.lower())
-               for t in _texts(spoken)), _texts(spoken)
+    assert any("caliente" in t.lower() for t in _texts(spoken)), _texts(spoken)
 
 
 def test_cold_tyres_detected_below_threshold(victor, spoken):
@@ -215,22 +214,26 @@ def test_gap_desc_includes_trend(victor):
 
 # ─── 5. Mid-lap projection ───────────────────────────────────────────────────
 
-def test_projection_fires_at_half_distance(victor, spoken):
+def test_projection_fires_at_half_distance(victor, spoken, monkeypatch):
+    monkeypatch.setattr(victor, "_nivel_radio", "entrenador")   # solo entrenador
     victor._zone_best = [4.5] * victor._N_ZONES
     victor._zone_cur_lap = [4.7] * 10 + [None] * 10  # 10 zonas completadas (50 %)
     victor._current.best_lap_ms = 90000.0
     victor._current.session = 2
     victor._project_lap_time()
-    assert any("por detrás de tu mejor" in t.lower() for t in _texts(spoken)), _texts(spoken)
+    assert any("detrás de tu mejor" in t.lower() or "pierdes" in t.lower()
+               for t in _texts(spoken)), _texts(spoken)
 
 
-def test_projection_detects_personal_best(victor, spoken):
+def test_projection_detects_personal_best(victor, spoken, monkeypatch):
+    monkeypatch.setattr(victor, "_nivel_radio", "entrenador")
     victor._zone_best = [4.5] * victor._N_ZONES
     victor._zone_cur_lap = [4.2] * 10 + [None] * 10  # 42 + 45 = 87 s vs best 90 s
     victor._current.best_lap_ms = 90000.0
     victor._current.session = 2
     victor._project_lap_time()
-    assert any("más rápido que tu mejor" in t.lower() for t in _texts(spoken)), _texts(spoken)
+    assert any("mejor que tu mejor" in t.lower() or "ganas" in t.lower()
+               for t in _texts(spoken)), _texts(spoken)
 
 
 # ─── 6. Controller mode en el system prompt ──────────────────────────────────
@@ -270,7 +273,7 @@ def test_crash_en_vuelta_0_avisa_y_dice_si_sigue_o_boxes(victor, spoken):
     victor._prev_dmg_max = 0.0
     victor._check_proactive_alerts()
     assert spoken, "en vuelta 0 con daño grave debe avisar"
-    assert "entra a boxes" in spoken[-1][1].lower(), spoken[-1][1]
+    assert "box" in spoken[-1][1].lower(), spoken[-1][1]
 
 
 def test_dano_moderado_en_vuelta_0_sugiere_seguir_con_cuidado(victor, spoken):
@@ -279,7 +282,7 @@ def test_dano_moderado_en_vuelta_0_sugiere_seguir_con_cuidado(victor, spoken):
     victor._current.dmg_front = 40.0
     victor._prev_dmg_max = 0.0
     victor._check_proactive_alerts()
-    assert spoken and "puedes seguir con cuidado" in spoken[-1][1].lower(), spoken[-1][1]
+    assert spoken and "puedes seguir" in spoken[-1][1].lower(), spoken[-1][1]
 
 
 def test_choque_no_repite_el_mismo_dano_como_acumulado(victor, spoken):
@@ -289,10 +292,10 @@ def test_choque_no_repite_el_mismo_dano_como_acumulado(victor, spoken):
     victor._current.dmg_centre = 81.5
     victor._prev_dmg_max = 0.0
     victor._check_proactive_alerts()
-    assert any("entra a boxes" in x for x in _texts(spoken))
+    assert any("box" in x.lower() for x in _texts(spoken))
     spoken.clear()
     victor._check_proactive_alerts()
-    assert not any("daño acumulado" in x.lower() for x in _texts(spoken)), _texts(spoken)
+    assert spoken == [], _texts(spoken)
 
 
 def test_segundo_golpe_en_otra_pieza_avisa_aunque_el_maximo_no_cambie(victor, spoken):
@@ -306,5 +309,4 @@ def test_segundo_golpe_en_otra_pieza_avisa_aunque_el_maximo_no_cambie(victor, sp
     victor._current.dmg_front = 58.7          # nuevo impacto: máximo global sigue 81.5
     victor._alert_times.pop("crash_reaction", None)
     victor._check_proactive_alerts()
-    assert any("morro 59" in x for x in _texts(spoken)), _texts(spoken)
-    assert any("entra a boxes" in x for x in _texts(spoken)), _texts(spoken)
+    assert len(spoken) == 1 and "box" in spoken[0][1].lower(), _texts(spoken)

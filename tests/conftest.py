@@ -68,3 +68,14 @@ def spoken(eng):
         yield captured
     finally:
         eng._tts_pq.put = orig_put
+
+
+@pytest.fixture(autouse=True)
+def _radio_limpia():
+    """La radio recuerda lo ya dicho: cada test empieza sin memoria."""
+    e = sys.modules.get("engineer")
+    if e is not None:
+        e._reset_radio()
+        e._nivel_radio = "normal"
+        e._pilot_talking.clear()
+    yield

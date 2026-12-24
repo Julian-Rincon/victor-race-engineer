@@ -359,6 +359,13 @@ def test_sector_solo_si_es_un_patron():
     assert "tres décimas en el dos" in dos[0].texto
 
 
+def test_entrenador_dice_la_curva_donde_pierde():
+    textos = [a.texto for a in _vuelta(zona=("Pouhon y sector medio", 0.42), nivel="entrenador",
+                                       cada=99)]
+    assert "Pierdes cuatro décimas en Pouhon y sector medio." in textos
+    assert _vuelta(zona=("Pouhon", 0.42)) == []
+
+
 def test_entrenador_dice_el_sector_a_la_primera():
     textos = [a.texto for a in _vuelta(deltas=[0, 0, 210], nivel="entrenador", cada=99)]
     assert any("en el tres" in t for t in textos)
@@ -500,7 +507,7 @@ def test_briefing_patron_de_manejo():
 def test_debrief():
     t = radio.debrief(posicion=2, zona="Pouhon y sector medio", perdida_s=0.42)
     assert t.startswith("Terminas segundo.") and "Pouhon" in t and "cuatro décimas" in t
-    assert radio.debrief(posicion=1) == "Ganaste. Buena carrera, Julian."
+    assert radio.debrief(posicion=1) == "Ganaste. Buena carrera, Julián."
 
 
 def test_presupuesto_briefing_y_debrief():
@@ -565,3 +572,202 @@ def test_elegir_da_uno_solo_y_salta_lo_que_no_cabe_ahora():
     solo_detalle = lambda i: i >= radio.DETALLE
     assert _elegir(radio.Memoria(), 0, pasa=solo_detalle, **kw).clave == "tiempo"
     assert _elegir(radio.Memoria(), 0, pasa=lambda _i: False, **kw) is None
+
+
+# ═══ Integración con engineer.py ════════════════════════════════════════════
+
+@pytest.fixture
+def pista(eng, spoken, monkeypatch):
+    """Carrera en curso, en recta, con el LLM contado y sin red."""
+    eng._alert_times.clear()
+    eng._deferred_msgs.clear()
+    eng._lap_history.clear()
+    eng._reset_zone_state()
+    eng._reset_sector_state()
+    llm: list = []
+    monkeypatch.setattr(eng, "_groq", lambda p, **k: llm.append(p) or "")
+    monkeypatch.setattr(eng, "_connected", True)
+    monkeypatch.setattr(eng, "_muted", False)
+    monkeypatch.setattr(eng, "_gap_mode", False)
+    monkeypatch.setattr(eng, "_prev_position", -1)
+    monkeypatch.setattr(eng, "_prev_best_lap_ms", 0.0)
+    monkeypatch.setattr(eng, "_prev_dmg_max", 0.0)
+    monkeypatch.setattr(eng, "_in_corner", lambda: False)
+    monkeypatch.setattr(eng._corner_map, "clear_ahead_m", lambda *a: float("inf"))
+    monkeypatch.setattr(eng, "_parse_tyre_range", lambda car: (75.0, 95.0))
+    t = eng.Telemetry(speed=180, spline=0.30, track_len=7000, position=4, cars=11, lap=4,
+                      session=2, track="spa", fuel=20.0, fuel_laps=12.0)
+    t.tyre_fl = t.tyre_fr = t.tyre_rl = t.tyre_rr = 85.0
+    monkeypatch.setattr(eng, "_current", t)
+
+    class P:
+        pass
+    p = P()
+    p.eng, p.t, p.llm, p.spoken = eng, t, llm, spoken
+    p.dicho = lambda: [x for _, x in spoken]
+    yield p
+    eng._deferred_msgs.clear()
+
+
+def _car(race_pos, spline, speed=180, nombre="Torres", idx=None):
+    return {"idx": idx or race_pos, "race_pos": race_pos, "spline": spline, "speed": speed,
+            "driver_name": nombre}
+
+
+def test_vuelta_normal_no_habla_ni_llama_al_llm(pista):
+    pista.eng._announce_lap(1, 153_000, 2.7, 4)
+    pista.eng._announce_lap(2, 153_500, 2.7, 4)
+    assert pista.dicho() == [] and pista.llm == []
+
+
+def test_record_sin_llm(pista):
+    pista.eng._announce_lap(1, 153_935, 2.7, 4)
+    pista.eng._announce_lap(2, 152_600, 2.7, 4)
+    assert len(pista.dicho()) == 1 and "treinta y dos seis" in pista.dicho()[0]
+    assert pista.llm == []
+
+
+def test_rival_a_menos_de_un_segundo_calla_lo_normal_pero_no_lo_importante(pista):
+    pista.t.cars_data = [_car(3, 0.3040)]          # 28 m a 180 km/h = 0,6 s
+    pista.t.tyre_rl = pista.t.tyre_rr = 99.0
+    pista.t.fuel_laps = 3.2
+    pista.eng._check_proactive_alerts()
+    assert pista.dicho() == ["Combustible para tres vueltas. Piensa en la parada."]
+    pista.t.cars_data = []                         # aire limpio: ahora sí
+    pista.eng._check_proactive_alerts()
+    assert "Traseras calientes. Suave a la salida." in pista.dicho()
+
+
+def test_solo_lo_importante_calla_gomas_calientes(pista, monkeypatch):
+    monkeypatch.setattr(pista.eng, "_nivel_radio", "importante")
+    pista.t.tyre_rl = pista.t.tyre_rr = 99.0
+    pista.eng._check_proactive_alerts()
+    assert pista.dicho() == []
+
+
+def test_alertas_no_se_repiten(pista):
+    pista.t.fuel_laps = 3.2
+    pista.t.tyre_rl = pista.t.tyre_rr = 99.0
+    for _ in range(10):
+        pista.eng._check_proactive_alerts()
+    assert len(pista.dicho()) == 2
+
+
+@pytest.mark.parametrize("nivel, habla", [("normal", False), ("entrenador", True)])
+def test_salida_de_pista_solo_en_modo_entrenador(pista, monkeypatch, nivel, habla):
+    monkeypatch.setattr(pista.eng, "_nivel_radio", nivel)
+    monkeypatch.setattr(pista.eng, "_was_off_track", False)
+    pista.t.tyres_out = 3
+    pista.eng._check_fast_alerts(pista.t, "SHM")
+    assert bool(pista.dicho()) == habla
+
+
+def test_bloqueo_dice_la_rueda(pista):
+    pista.t.brake, pista.t.slip_fl = 0.8, 9.0
+    pista.eng._check_fast_alerts(pista.t, "SHM")
+    assert pista.dicho() == ["Bloqueas delante izquierda."]
+
+
+def test_briefing_sin_llm_y_sin_inventar_presiones(pista, monkeypatch):
+    monkeypatch.setattr(pista.eng.victor_memory, "load",
+                        lambda: {"spa::": {"recurring_weak_zones": ["La Source"]}})
+    pista.eng._session_briefing(pista.t)
+    assert pista.dicho() == ["Ojo en La Source: ahí sueles perder tiempo."]
+    assert pista.llm == []
+
+
+def test_debrief_sin_llm(pista, monkeypatch):
+    guardado = {}
+    monkeypatch.setattr(pista.eng.victor_memory, "record_debrief",
+                        lambda *a, **k: guardado.update(k))
+    laps = [pista.eng.LapRecord(lap=i, time_ms=153_000, fuel_used=2.7, pos=2) for i in (1, 2, 3)]
+    pista.eng._post_race_debrief(pista.t, laps)
+    assert pista.dicho() == ["Terminas segundo. Buena carrera."]
+    assert guardado["debrief_note"] == pista.dicho()[0] and pista.llm == []
+
+
+@pytest.fixture
+def voz(pista, tmp_path, monkeypatch):
+    def run(texto):
+        wav = tmp_path / "rec.wav"
+        wav.write_bytes(b"")
+        monkeypatch.setattr(pista.eng, "_transcribe", lambda p: f"Victor, {texto}")
+        pista.spoken.clear()
+        pista.eng._handle_voice(str(wav))
+        return pista.dicho()
+    pista.di = run
+    return pista
+
+
+@pytest.mark.parametrize("pregunta", [
+    "¿cuánto combustible me queda?", "¿cómo están las gomas?", "¿tengo daños?",
+    "¿en qué posición voy?", "¿a cuánto está el de adelante?", "estado", "¿dónde pierdo?"])
+def test_preguntas_de_datos_no_van_al_llm(voz, pregunta):
+    out = voz.di(pregunta)
+    assert len(out) == 1 and radio.palabras(out[0]) <= 14
+    assert voz.llm == []
+
+
+def test_grados_solo_si_los_pide(voz):
+    assert voz.di("¿cómo están las gomas?") == ["Gomas bien."]
+    assert "grados" in voz.di("¿cuántos grados tienen las gomas?")[0]
+
+
+def test_mas_detalle_amplia_la_ultima_respuesta(voz):
+    corto = voz.di("¿cuánto combustible me queda?")[0]
+    largo = voz.di("más detalle")[0]
+    assert largo != corto and "litros" in largo
+
+
+def test_comandos_de_nivel(voz):
+    eng = voz.eng
+    voz.di("habla menos")
+    assert eng._nivel_radio == "importante"
+    voz.di("habla más")
+    assert eng._nivel_radio == "normal"
+    voz.di("modo entrenador")
+    assert eng._nivel_radio == "entrenador"
+    voz.di("solo lo importante")
+    assert eng._nivel_radio == "importante" and eng._muted is False
+
+
+def test_respuesta_larga_del_llm_se_recorta(voz, monkeypatch):
+    largo = ("Aguanta dos vueltas más. Después entra y monta gomas nuevas para el final "
+             "porque así llegas con margen de sobra.")
+    monkeypatch.setattr(voz.eng, "_groq", lambda p, **k: largo)
+    voz.t.fuel_laps = 2.0
+    assert voz.di("¿qué estrategia hacemos?") == ["Aguanta dos vueltas más."]
+    assert "gomas nuevas" in voz.di("dame detalles")[0]
+
+
+def test_si_no_cabe_ni_una_frase_va_la_version_determinista(voz, monkeypatch):
+    monkeypatch.setattr(voz.eng, "_groq",
+                        lambda p, **k: "Yo " + "creo que " * 20 + "deberías parar.")
+    assert voz.di("¿entro a boxes?") == ["No hace falta parar por combustible."] \
+        or voz.di("¿entro a boxes?") == ["Tienes combustible para doce vueltas."]
+
+
+def test_cifra_inventada_por_el_llm_no_se_dice(voz, monkeypatch):
+    monkeypatch.setattr(voz.eng, "_groq", lambda p, **k: "Entra en la vuelta 27.")
+    assert "27" not in voz.di("¿qué estrategia hacemos?")[0]
+
+
+def test_el_contexto_del_llm_lleva_conclusiones(voz):
+    voz.di("cuéntame algo del coche")
+    prompt = voz.llm[-1]
+    assert "Combustible: Para doce vueltas." in prompt and "Gomas: Gomas bien." in prompt
+    assert "°C" not in prompt and "85" not in prompt
+
+
+def test_system_prompt_corto_y_con_las_reglas(eng):
+    assert radio.palabras(eng._SYSTEM) < 320
+    for regla in ("NUNCA INVENTES DATOS", "Julián", "MANDO"):
+        assert regla in eng._SYSTEM
+
+
+def test_mientras_habla_el_piloto_lo_no_urgente_espera(pista):
+    pista.eng._pilot_talking.set()
+    pista.eng._say("Gomas bien otra vez.", priority=2)
+    pista.eng._say("Box, box. Combustible.", priority=1)
+    assert pista.dicho() == ["Box, box. Combustible."]
+    assert [m[1] for m in pista.eng._deferred_msgs] == ["Gomas bien otra vez."]

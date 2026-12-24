@@ -230,9 +230,9 @@ def test_modo_gap_activates_gap_mode(eng, voice):
 
 
 def test_para_inside_a_question_does_not_mute(eng, voice):
-    voice("Victor, ¿para cuántas vueltas me alcanza el combustible?")
+    out = voice("Victor, ¿para cuántas vueltas me alcanza el combustible?")
     assert eng._muted is False
-    assert voice.llm.called           # fue al flujo de combustible
+    assert "vueltas" in out[0] or "combustible" in out[0]     # flujo de combustible
 
 
 def test_short_para_still_mutes(eng, voice):
@@ -250,23 +250,24 @@ def test_without_llm_fuel_question_still_gets_an_answer(eng, voice, monkeypatch)
     t = eng.Telemetry(); t.fuel = 23.4; t.fuel_laps = 7.2
     monkeypatch.setattr(eng, "_current", t)
     out = voice("Victor, cuánto combustible me queda")
-    assert out and "23.4 litros" in out[0] and "7 vueltas" in out[0]
+    assert out == ["Para siete vueltas."]
 
 
 def test_local_stt_typo_neomaticos_routes_to_tyres(eng, voice, monkeypatch):
     t = eng.Telemetry(); t.tyre_fl = 85; t.tyre_fr = 88; t.tyre_rl = 80; t.tyre_rr = 81
     monkeypatch.setattr(eng, "_current", t)
+    monkeypatch.setattr(eng, "_parse_tyre_range", lambda car: (75.0, 95.0))
     out = voice("Víctor, ¿cómo están los neomáticos?")
-    assert "Delanteras 85 y 88" in out[0]
+    assert out == ["Gomas bien."]
 
 
 def test_local_reply_damage_and_sector(eng):
     t = eng.Telemetry()
     assert eng._local_reply("damage", t) == "Sin daños, coche limpio."
     t.dmg_front = 40
-    assert "Considera boxes" in eng._local_reply("damage", t)
+    assert "Puedes seguir" in eng._local_reply("damage", t)
     t.last_splits = [30000, 31000, 29000]; t.best_splits = [29900, 30500, 29000]
-    assert "sector 2" in eng._local_reply("sector", t)
+    assert "en el dos" in eng._local_reply("sector", t)
 
 
 def test_fmt_lap(eng):
@@ -295,10 +296,9 @@ def test_speakable(eng, raw, spoken):
 
 
 def test_gap_and_damage_natural_phrasings_route(eng, voice):
-    voice("Victor, a cuánto está el de adelante")
-    assert "gaps con rivales" in voice.llm.call_args[0][0]
-    voice("Victor, tengo daños")
-    assert "daños" in voice.llm.call_args[0][0]
+    assert "rival" in voice("Victor, a cuánto está el de adelante")[0]
+    assert "daño" in voice("Victor, tengo daños")[0].lower()
+    voice.llm.assert_not_called()
 
 
 def test_failures_after_an_expired_rate_limit_still_trip_breaker():
@@ -348,7 +348,9 @@ def test_openrouter_heal_picks_only_free_models():
 
 def test_tyre_life_wording_is_remaining_life(eng):
     t = eng.Telemetry(); t.tyre_wear_fl = t.tyre_wear_fr = t.tyre_wear_rl = t.tyre_wear_rr = 96
-    assert "96 por ciento de vida" in eng._local_reply("tyres", t)
+    t.tyre_fl = t.tyre_fr = t.tyre_rl = t.tyre_rr = 85
+    detalle = eng.radio.responder("tyres", eng._foto(t)).detalle
+    assert "Vida noventa y seis por ciento" in detalle
 
 
 def test_local_ollama_is_last_and_never_uses_gpu():
@@ -379,7 +381,7 @@ def test_local_llm_skipped_when_allow_local_false():
 
 def test_fuel_question_does_not_use_local_llm_but_free_question_does(eng, voice):
     voice("Victor, cuánto combustible me queda")
-    assert voice.llm.call_args.kwargs["allow_local"] is False
+    voice.llm.assert_not_called()              # el dato sale de la telemetría
     voice("Victor, cuéntame un chiste de ingenieros")
     assert voice.llm.call_args.kwargs["allow_local"] is True
 

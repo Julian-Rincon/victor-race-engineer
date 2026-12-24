@@ -80,32 +80,34 @@ def test_ttl_propio_del_mensaje(race, monkeypatch):
     assert eng._deferred_msgs[0][3] == 8
 
 
-def test_vuelta_lenta_una_sola_vez_por_vuelta(race, spoken, monkeypatch):
+def test_ritmo_cayendo_se_dice_una_vez(race, spoken, monkeypatch):
     eng, t, m = race
-    laps = [eng.LapRecord(lap=1, time_ms=153000, fuel_used=2.7),
-            eng.LapRecord(lap=2, time_ms=156300, fuel_used=2.7)]
-    eng._pace_drop_lap = -1
+    laps = [eng.LapRecord(lap=i, time_ms=ms, fuel_used=2.7)
+            for i, ms in enumerate((153000, 153400, 153900, 154500), 1)]
     monkeypatch.setattr(eng, "_connected", True)
-    t.car = "rss_gtm_lanzo_v10"
     with eng._lock:
         eng._lap_history.clear(); eng._lap_history.extend(laps)
     for _ in range(4):
-        eng._alert_times.pop("rival_close", None)   # aunque el cooldown venza
-        eng._check_proactive_alerts()
-    hits = [x for x in _texts(spoken) if "más lenta" in x]
+        eng._check_proactive_alerts()          # el ritmo ya no se mira aquí
+    assert not any("ritmo" in x.lower() for x in _texts(spoken)), _texts(spoken)
+    eng._announce_lap(4, 154500, 2.7, 4)
+    eng._announce_lap(5, 154600, 2.7, 4)
+    hits = [x for x in _texts(spoken) if "ritmo" in x.lower()]
     assert len(hits) == 1, _texts(spoken)
 
 
 def test_vuelta_1_no_es_record(race, spoken, monkeypatch):
     eng, t, m = race
-    prompts = []
-    monkeypatch.setattr(eng, "_groq", lambda p, **k: prompts.append(p) or "ok")
+    llm = []
+    monkeypatch.setattr(eng, "_groq", lambda p, **k: llm.append(p) or "ok")
+    record = ("mejor vuelta", "récord", "vuelta rápida")
+    eng._lap_history.clear()        # la app la vacía en cada sesión nueva
     t.best_lap_ms = 153935          # AC ya puso esta vuelta como mejor
     eng._announce_lap(1, 153935, 2.7, 4)
-    assert "RÉCORD" not in prompts[-1].upper() or "NO DIGAS RÉCORD" in prompts[-1].upper()
-    assert "VUELTA RÁPIDA" not in prompts[-1]
-    assert "2:33.935" in prompts[-1]          # tiempo en m:ss, no "153.935 s"
+    assert spoken == [], _texts(spoken)
     eng._announce_lap(2, 152000, 2.7, 4)      # mejora la 1 → ahora sí
-    assert "VUELTA RÁPIDA" in prompts[-1]
-    eng._announce_lap(3, 154000, 2.7, 4)
-    assert "VUELTA RÁPIDA" not in prompts[-1]
+    assert len(spoken) == 1 and any(k in spoken[0][1].lower() for k in record), _texts(spoken)
+    spoken.clear()
+    eng._announce_lap(4, 154000, 2.7, 4)
+    assert not any(k in x.lower() for x in _texts(spoken) for k in record)
+    assert llm == []

@@ -45,6 +45,7 @@ import victor_corner
 import victor_duck
 import victor_ears
 import victor_memory
+import victor_radio as radio
 import victor_wake
 
 # ─── Configuration ──────────────────────────────────────────────────────────────
@@ -108,15 +109,9 @@ LOCKUP_SLIP_THRESHOLD  = 6.0
 LOCKUP_BRAKE_THRESHOLD = 0.3
 OFF_TRACK_WHEELS_WARN  = 2  # de 4 ruedas fuera de pista
 
-FUEL_LAPS_WARN   = 3.5
-FUEL_LAPS_CRIT   = 1.8
 TYRE_TEMP_WARN   = 95.0
 TYRE_TEMP_CRIT   = 105.0
-TYRE_WEAR_WARN   = 25.0       # % remaining
-DAMAGE_WARN       = 30.0      # damage level that triggers alert (0-100 scale)
-DAMAGE_BOX        = 60.0      # daño en cualquier parte: a boxes a reparar
-DAMAGE_CENTRE_BOX = 50.0      # daño en el centro (chasis/motor): a boxes
-RIVAL_CLOSE_LAP  = 0.6        # seconds/lap pace drop → rival closing alert
+DAMAGE_WARN       = radio.DANO_AVISO   # daño que ya se avisa (escala 0-100)
 CONTROLLER_MODE  = True        # True = mando/stick coaching (vs. volante)
 
 # AC session types (from ACSData.cs AC_SESSION_TYPE enum)
@@ -138,16 +133,12 @@ def _is_timed_session(s: int) -> bool:
     """True for sessions where lap times / sector coaching matter."""
     return s in (0, 1, 2, 3, 4)
 
-# Alert cooldowns (seconds)
+# Cooldowns de eventos (s). Lo que se repite o no de lo DICHO lo lleva
+# radio.Memoria: solo vuelve si empeoró o pasó mucho.
 COOLDOWN: dict[str, float] = {
-    "fuel_warn":    65.0, "fuel_crit":     28.0,
-    "tyre_warn":    50.0, "tyre_crit":     22.0,
-    "tyre_cold":    60.0, "tyre_wear":     90.0,
-    "damage":       60.0, "rival_close":   30.0,
-    "pit_window":   60.0, "session_brief": 999.0,
-    "coaching":     60.0, "crash_reaction": 8.0,
-    "dirty_move":   15.0, "midlap_proj":   35.0,
-    "brake_lockup": 15.0, "off_track":     45.0,
+    "session_brief": 999.0, "crash_reaction": 8.0,
+    "dirty_move":   15.0,   "midlap_proj":    35.0,
+    "brake_lockup": 15.0,   "off_track":      45.0,
 }
 
 # ─── Mini-sector coaching ────────────────────────────────────────────────────────
@@ -934,7 +925,6 @@ _muted            = False
 _gap_mode         = False
 _voice_lock       = threading.Lock()   # one LLM call at a time — prevents response flood
 _race_started     = False      # True after lap 1 starts
-_audio_check_done = False      # True after race-start audio check fires
 _pre_race_done    = False      # True after pre-race briefing has been given
 _race_finished    = False      # True after debrief has fired
 _last_session     = -1         # previous session type; used to detect session changes
@@ -944,7 +934,6 @@ _car_db: dict[str, dict] = {} # built at startup from AC's ui_car.json files
 _prev_dmg_max     = 0.0        # max damage value from last frame (compat)
 _prev_dmg_parts   = (0.0, 0.0, 0.0, 0.0, 0.0)  # frente, atrás, izq, der, centro
 _prev_position    = -1         # race position last frame (to detect sudden pos loss)
-_pace_drop_lap    = -1         # última vuelta evaluada para "vuelta más lenta"
 _was_off_track    = False      # flanco: solo avisar al SALIR de pista, no mientras sigue afuera
 _on_track_since   = 0.0        # timestamp: cuándo volvió a pista (histéresis anti-flicker)
 _OFF_TRACK_REARM_S = 0.5       # tiempo continuo en pista antes de poder re-disparar
@@ -985,61 +974,47 @@ _DEFERRED_STALE_S = 25.0
 _deferred_msgs:   list[tuple[int, str, float, float]] = []   # (priority, text, queued_at, ttl)
 _deferred_lock    = threading.Lock()
 
-# Crash reaction templates — rotate to avoid repetition
-_CRASH_TEMPLATES = [
-    "¡Coño! Daño de golpe —",
-    "¡Hostia! Contacto fuerte —",
-    "¡Joder, Julián! Impacto —",
-    "¡Mierda! Golpe —",
-]
-_crash_idx = 0
+# Radio: lo ya dicho y el nivel de charla que pidió el piloto.
+_memoria        = radio.Memoria()
+_nivel_radio    = cfg.RADIO_LEVEL
+_ultimo_detalle = ""                 # lo que se dice si pide "más detalle"
+_pos_dicha      = 0                  # posición en la última vuelta
+_deltas_previos: Optional[list] = None
+_pilot_talking  = threading.Event()  # mientras habla, lo no urgente espera
+
+
+def _reset_radio() -> None:
+    """Sesión nueva: nada de lo dicho ni de los gaps anteriores cuenta."""
+    global _ultimo_detalle, _pos_dicha, _deltas_previos
+    _memoria.reset()
+    _ultimo_detalle = ""
+    _pos_dicha = 0
+    _deltas_previos = None
+    with _gap_snaps_lock:
+        _gap_snapshots.clear()
+
 
 # ─── LLM ────────────────────────────────────────────────────────────────────────
 
 _SYSTEM = """\
-Eres Victor, ingeniero de carrera de GT3 y resistencia (WEC/ELMS/GT World Challenge).
-Tienes personalidad real: normalmente eres calmado y profesional, pero reaccionas con emoción auténtica
-cuando hay choques, tomas de posición sucias o momentos épicos. Eso te hace humano, no un robot.
+Eres Victor, ingeniero de carrera de Julián, por radio en Assetto Corsa.
+El piloto va conduciendo: cada palabra le cuesta atención.
 
-EL PILOTO SE LLAMA JULIAN. Úsalo con naturalidad en momentos clave:
-al dar instrucciones, motivar, alertar, o reaccionar. No en cada frase.
+CÓMO HABLAS
+- Primero la orden o la respuesta; el motivo después, solo si cabe. Una idea.
+- Máximo catorce palabras. Sin listas y sin recitar telemetría.
+- Contesta exactamente lo que pregunta. Más detalle solo si lo pide.
+- Si no cambia lo que él haría, no lo digas. Ni consejos genéricos ni ánimos de relleno.
+- NUNCA INVENTES DATOS ni hagas cuentas: usa las conclusiones del contexto tal como vienen.
+  Si el dato falta o no es fiable, dilo en pocas palabras: "No tengo ese dato."
+- El nombre Julián, casi nunca: solo en una emergencia o un récord.
+- Emoción breve solo en un choque o un récord.
+- Texto plano, sin markdown ni emojis. Posición: "segundo", nunca "P2".
 
-CONTEXTO DEL PILOTO: compite en Assetto Corsa en GT3, GTE, LMP2 y carreras de resistencia.
-Las carreras son stints largos — el foco es gestión de gomas, combustible y tráfico, no puro ritmo.
-
-MODOS DE COMUNICACIÓN (adapta el tono al momento):
-
-1. NORMAL — calmado, datos, radio de boxes:
-   "Vuelta 8, uno cuarenta y dos seis. Consistente, sigue así."
-   "Julián, Torres a 2.1 y bajando su ritmo. Él en gomas viejas."
-
-2. MOTIVACIÓN — cuando hace una buena vuelta, adelanta, o aguanta presión:
-   "¡Así se hace, Julián! Eso es exactamente lo que necesitábamos."
-   "Perfecto, campeón. La vuelta fue limpia — ya lo tienes."
-   "¡Brutal esa frenada! Sigue así, que el podio está ahí."
-
-3. REACCIÓN A CHOQUE/INCIDENTE — sueltas una palabra de impacto, luego datos:
-   "¡Coño! ¿Estás bien? Revisa el morro — daño frontal."
-   "¡Hostia! Contacto trasero — dime cómo responde el coche."
-   "¡Joder, Julián! Eso fue un toque sucio. ¿Cómo va la dirección?"
-   "¡Mierda! Daño en el difusor. Box esta vuelta o la siguiente."
-
-4. TOMA DE POSICIÓN ILEGAL / SUCIA (cuando te sacan de la pista o toman posición de forma agresiva):
-   "¡Eso es juego sucio! Guarda la posición, Julián — deja que la FIA lo vea."
-   "¡Imbécil ese García! Tú mantén la cabeza fría — viene la revancha."
-   "Te sacaron del circuito. Protesta y sigue — el ritmo lo tienes tú."
-   "¡Qué movida más sucia! No te enganches, Julián — foco en la carrera."
-
-REGLAS:
-- MÁXIMO 2 frases. Urgencia = frase corta.
-- NUNCA INVENTES DATOS: nombres, gaps, tiempos o daños que no estén en el contexto NO existen.
-  Los nombres de los ejemplos (Torres, García) son ilustrativos, jamás los uses. Si falta un dato,
-  dilo en pocas palabras ("sin datos de rivales ahora").
-- Usa el nombre del rival cuando el contexto lo trae; si no, "el de adelante" está bien.
-- Texto plano, sin markdown, asteriscos ni emojis: todo se lee en voz alta.
-- Pit: "Box en esta vuelta." Tiempos: "más tres décimas". Posición: "segundo", nunca "P2".
-- Las groserías solo en situaciones de impacto real (choque o jugada sucia). Una sola, al principio.
-- Después de la reacción emocional, vuelve al modo profesional con datos.
+EJEMPLOS
+¿Llego? Sí, alcanza. Te sobran dos vueltas.
+¿Entro ya? No. Aguanta fuera.
+¿Cómo voy? Cuarto. El de delante a ocho décimas.
 """
 
 if CONTROLLER_MODE:
@@ -1052,23 +1027,6 @@ if CONTROLLER_MODE:
         "- Evita referencias a técnicas de volante (contrarremolque fino, corrección rápida).\n"
         "- El stick tiene menos resolución: preferir estabilidad sobre el límite extremo."
     )
-
-
-def _natural_position(pos: int, cars: int) -> str:
-    """Convert P3/12 into natural racing language."""
-    if pos <= 0 or cars <= 0:
-        return "posición desconocida"
-    if pos == 1:
-        return "liderando"
-    if pos == 2:
-        return "segundo lugar, a un puesto del liderato"
-    if pos == 3:
-        return "tercero, en el podio"
-    behind_podium = pos - 3
-    from_last = cars - pos
-    if from_last <= 2:
-        return f"último grupo, {from_last + 1} de atrás"
-    return f"{pos}° de {cars} ({behind_podium} detrás del podio)"
 
 
 def _get_driver_name(race_pos: int, fallback: str = "") -> str:
@@ -1090,22 +1048,6 @@ def _zone_label_for(track: str, zone_idx: int) -> str:
         if h_start <= zone_mid <= h_end:
             return label
     return f"zona del {int(zone_start*100)}-{int(zone_end*100)}% del circuito"
-
-
-def _coaching_prompt(track: str, zone_deltas: list[tuple[float, int]]) -> str:
-    """Build a coaching prompt from worst zone deltas for the LLM."""
-    if not zone_deltas:
-        return ""
-    lines = []
-    for delta_s, zone_idx in zone_deltas[:2]:
-        label = _zone_label_for(track, zone_idx)
-        lines.append(f"  - {label}: +{delta_s:.2f}s vs tu mejor vuelta")
-    return (
-        f"ANÁLISIS DE VUELTA — ZONAS CON MAYOR PÉRDIDA EN {track.upper()}:\n"
-        + "\n".join(lines)
-        + "\nDa una instrucción de conducción accionable y específica para la zona con mayor pérdida. "
-          "Máximo 1 frase. Estilo ingeniero F1 directo."
-    )
 
 
 def _gap_trend(car_idx: int, current_gap: float) -> str:
@@ -1140,52 +1082,92 @@ def _gap_desc(t: Telemetry) -> str:
     return ", ".join(parts)
 
 
-def _ctx() -> str:
-    """Compact race context for LLM."""
-    with _lock:
-        t    = _current
-        laps = list(_lap_history)
+def _ref_lap_ms(t: Telemetry) -> float:
+    return t.best_lap_ms if t.best_lap_ms > 30000 else t.last_lap_ms
 
-    compound  = f" ({t.tyre_compound})" if t.tyre_compound else ""
-    tmax      = max(t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr)
-    twear_min = min(t.tyre_wear_fl, t.tyre_wear_fr, t.tyre_wear_rl, t.tyre_wear_rr)
-    nat_pos   = _natural_position(t.position, t.cars)
-    gap_info  = _gap_desc(t)
 
-    # Include car type so LLM can give type-appropriate advice
-    car_type  = _classify_car(t.car) if t.car else ""
-    car_label = CAR_PROFILES.get(car_type, {}).get("label", "")
-    car_str   = f" [{car_label}]" if car_label else ""
+def _faltan_vueltas(t: Telemetry) -> Optional[int]:
+    return radio.vueltas_restantes(t.session, t.time_left, _ref_lap_ms(t))
 
-    ctx = (
-        f"[{_session_name(t.session)}][{t.track}{('/' + t.track_layout) if t.track_layout else ''}]{car_str} "
-        f"{nat_pos} | V{t.lap} | {t.speed:.0f}km/h\n"
-        f"Comb: {t.fuel:.1f}L (~{t.fuel_laps:.1f}v) | "
-        f"Neumáticos{compound}: FL{t.tyre_fl:.0f} FR{t.tyre_fr:.0f} "
-        f"RL{t.tyre_rl:.0f} RR{t.tyre_rr:.0f}°C (max{tmax:.0f}) vida_gomas_min={twear_min:.0f}% (100%=nuevas)"
+
+def _rival_en(t: Telemetry, pos: int, delante: bool, al_cruzar: bool) -> Optional["radio.Rival"]:
+    """Rival en la posición `pos`. Al cruzar meta se comparan las dos últimas
+    fotos de gap (la última se acaba de tomar); a media vuelta, ahora vs la última."""
+    car = next((c for c in t.cars_data if c.get("race_pos", 99) == pos), None)
+    if car is None:
+        return None
+    gap = _gap_seconds(t, car)
+    if gap >= 99:
+        return None
+    with _gap_snaps_lock:
+        hist = list(_gap_snapshots.get(car.get("idx", -1), []))
+    if al_cruzar:
+        cambio = hist[-1] - hist[-2] if len(hist) >= 2 else None
+    else:
+        cambio = gap - hist[-1] if hist else None
+    nombre = (car.get("driver_name") or _get_driver_name(pos, "")).split()
+    return radio.Rival(nombre[0] if nombre else "", gap, cambio, delante)
+
+
+def _rivales(t: Telemetry, al_cruzar: bool = False):
+    if t.position <= 0:
+        return None, None
+    return (_rival_en(t, t.position - 1, True, al_cruzar),
+            _rival_en(t, t.position + 1, False, al_cruzar))
+
+
+def _situacion(t: Telemetry) -> str:
+    delante = detras = None
+    for car in t.cars_data:
+        if car.get("in_pit") or car.get("in_pitlane"):
+            continue
+        diff = (car.get("spline", t.spline) - t.spline + 0.5) % 1.0 - 0.5
+        gap = _gap_seconds(t, car)
+        if diff >= 0:
+            delante = gap if delante is None else min(delante, gap)
+        else:
+            detras = gap if detras is None else min(detras, gap)
+    carrera = t.session == 2
+    r_del, r_det = _rivales(t) if carrera else (None, None)
+    ref = _ref_lap_ms(t)
+    return radio.situacion(
+        rival_delante=r_del.gap if r_del else None, rival_detras=r_det.gap if r_det else None,
+        trafico_delante=delante, trafico_detras=detras,
+        primera_vuelta=carrera and t.lap == 0,
+        final=carrera and ref > 30000 and 0 < t.time_left < 1.5 * ref,
     )
-    if gap_info:
-        ctx += f"\nGaps: {gap_info}"
 
-    if t.last_lap_ms > 30000:
-        ctx += f"\nÚltima: {t.last_lap_ms/1000:.3f}s | Mejor: {t.best_lap_ms/1000:.3f}s"
-        if len(t.last_splits) == len(t.best_splits) == 3 and t.last_splits:
-            deltas = [t.last_splits[i] - t.best_splits[i] for i in range(3)]
-            ctx += f" | ΔS: S1{deltas[0]:+.0f}ms S2{deltas[1]:+.0f}ms S3{deltas[2]:+.0f}ms"
 
-    fpl = [r.fuel_used for r in laps if r.fuel_used > 0.05]
-    if fpl:
-        ctx += f"\nConsumo: {sum(fpl)/len(fpl):.2f}L/v"
+def _pasa(t: Telemetry):
+    """Filtro de charla para este momento: importancia -> ¿se dice?"""
+    sit, nivel = _situacion(t), _nivel_radio
+    return lambda importancia: radio.permitido(importancia, sit, nivel)
 
-    # Damage
-    max_dmg = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
-    if max_dmg > 5:
-        ctx += f"\nDaño: frente{t.dmg_front:.0f}% tras{t.dmg_rear:.0f}% izq{t.dmg_left:.0f}% der{t.dmg_right:.0f}% centro{t.dmg_centre:.0f}%"
-        verdict = _damage_verdict(t)
-        if verdict:
-            ctx += f" ({verdict})"
 
-    return ctx
+def _foto(t: Telemetry) -> "radio.Foto":
+    with _lock:
+        usos = [r.fuel_used for r in _lap_history if r.fuel_used > 0.05][-3:]
+    delante, detras = _rivales(t)
+    splits_ok = len(t.last_splits) == len(t.best_splits) == 3
+    return radio.Foto(
+        posicion=t.position, coches=t.cars, sesion=t.session, delante=delante, detras=detras,
+        litros=t.fuel, vueltas_comb=t.fuel_laps,
+        consumo=sum(usos) / len(usos) if usos else 0.0, restantes=_faltan_vueltas(t),
+        temps=(t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr), rango=_parse_tyre_range(t.car),
+        desgaste=min(t.tyre_wear_fl, t.tyre_wear_fr, t.tyre_wear_rl, t.tyre_wear_rr),
+        danos=(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre),
+        deltas=[t.last_splits[i] - t.best_splits[i] for i in range(3)] if splits_ok else None,
+    )
+
+
+def _ctx() -> str:
+    """Contexto para el LLM: lo ya concluido, no una lista de cifras."""
+    with _lock:
+        t = _current
+    donde = f"{t.track}{('/' + t.track_layout) if t.track_layout else ''}"
+    coche = CAR_PROFILES.get(_classify_car(t.car) if t.car else "", {}).get("label", "")
+    cabeza = f"{_session_name(t.session)} en {donde}" + (f", {coche}" if coche else "") + "."
+    return f"{cabeza}\n{radio.conclusiones(_foto(t))}"
 
 
 def _groq(user_msg: str, max_tokens: int = 110, allow_local: bool = False) -> str:
@@ -1346,7 +1328,7 @@ def _tts_worker():
         if _muted and pri >= 2:   # muted: only spotter(0) and critical(1) pass
             _tts_pq.task_done()
             continue
-        if pri >= 1 and not _can_talk(text):
+        if pri >= 1 and (not _can_talk(text) or (pri >= 2 and _pilot_talking.is_set())):
             # Se encoló en recta pero ya entramos en curva: esperar.
             _defer(pri, text)
             _tts_pq.task_done()
@@ -1446,7 +1428,7 @@ def _say(text: str, priority: int = 2, ttl: Optional[float] = None):
     if not text or not text.strip():
         return
     text = text.strip()
-    if priority >= 1 and not _can_talk(text):
+    if priority >= 1 and (not _can_talk(text) or (priority >= 2 and _pilot_talking.is_set())):
         _defer(priority, text, ttl)
         return
     _tts_pq.put((priority, text))
@@ -1652,9 +1634,9 @@ def _reset_zone_state():
 
 
 def _file_worker():
-    global _connected, _current, _race_started, _audio_check_done, _pre_race_done, _last_session, \
+    global _connected, _current, _race_started, _pre_race_done, _last_session, \
            _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
-           _session_off_track_count, _session_lockup_count, _session_crash_count, _pace_drop_lap
+           _session_off_track_count, _session_lockup_count, _session_crash_count
 
     # Auto-detect source: SHM reader (/tmp/) preferred, bridge (ACEngineer dir) as fallback
     shm_seen = [0.0]
@@ -1756,11 +1738,10 @@ def _file_worker():
                             # Any session change: reset state
                             _pre_race_done    = False
                             _race_started     = False
-                            _audio_check_done = False
                             _race_finished    = False
                             _lap_history.clear()
                             _reset_zone_state()
-                            _pace_drop_lap = -1
+                            _reset_radio()
                             with _deferred_lock:      # nada de la sesión anterior
                                 _deferred_msgs.clear()
                             with _alert_times_lock:
@@ -1947,6 +1928,16 @@ def _gap_seconds(t: Telemetry, car: dict) -> float:
 _bridge_limitation_warned = False
 
 
+def _avisar(aviso: Optional["radio.Aviso"], ttl: Optional[float] = None) -> None:
+    """Dice un aviso. Seguridad (críticos, daños, bloqueos) con prioridad 1:
+    pasa aunque esté en silencio; lo crítico aguanta más esperando la recta."""
+    if aviso is None:
+        return
+    urgente = aviso.importancia == radio.CRITICO
+    seguridad = urgente or aviso.clave in ("dano", "bloqueo", "fuera")
+    _say(aviso.texto, priority=1 if seguridad else 2, ttl=ttl or (90 if urgente else None))
+
+
 def _check_fast_alerts(t: Telemetry, src_name: str):
     """Detección de eventos cortos (bloqueo de frenos, salida de pista) que
     necesitan muestrearse en el loop rápido de telemetría (~40ms) — llamarlas
@@ -1981,11 +1972,10 @@ def _check_fast_alerts(t: Telemetry, src_name: str):
     now = time.time()
     if is_off_now:
         if not _was_off_track:
-            # Una sola frase (sin resto que se repita después), con cooldown
-            # propio para pianos de Spa, y caduca rápido: dicho 20 s tarde ya
-            # no sirve de nada.
-            if _can_alert("off_track"):
-                _say("Fuera de pista, vuelve con cuidado.", priority=1, ttl=8)
+            # Él ya sabe que se salió: solo el modo entrenador lo comenta, con
+            # cooldown para los pianos de Spa y caducidad corta.
+            if _nivel_radio == "entrenador" and _can_alert("off_track") and _pasa(t)(radio.NORMAL):
+                _avisar(radio.Aviso(radio.NORMAL, _memoria.frase("fuera_pista"), "fuera"), ttl=8)
             _was_off_track = True
             _session_off_track_count += 1
         _on_track_since = 0.0
@@ -1997,32 +1987,16 @@ def _check_fast_alerts(t: Telemetry, src_name: str):
 
     # Bloqueo de frenos — rule-based (primera pasada, ver umbral arriba).
     if t.brake > LOCKUP_BRAKE_THRESHOLD:
-        slips = {"delantera izq": t.slip_fl, "delantera der": t.slip_fr,
-                 "trasera izq": t.slip_rl,   "trasera der": t.slip_rr}
-        wheel, worst_slip = max(slips.items(), key=lambda kv: kv[1])
-        if worst_slip > LOCKUP_SLIP_THRESHOLD and _can_alert("brake_lockup"):
-            _say(f"Bloqueo en la rueda {wheel} — suelta un poco el freno antes de girar.", priority=1)
+        slips = dict(zip(radio.RUEDAS, (t.slip_fl, t.slip_fr, t.slip_rl, t.slip_rr)))
+        rueda, peor = max(slips.items(), key=lambda kv: kv[1])
+        if peor > LOCKUP_SLIP_THRESHOLD and _can_alert("brake_lockup"):
             _session_lockup_count += 1
-
-
-def _damage_parts(t: Telemetry) -> list[str]:
-    parts = []
-    if t.dmg_front  > 5: parts.append(f"morro {t.dmg_front:.0f}%")
-    if t.dmg_rear   > 5: parts.append(f"difusor {t.dmg_rear:.0f}%")
-    if t.dmg_left   > 5: parts.append(f"izquierda {t.dmg_left:.0f}%")
-    if t.dmg_right  > 5: parts.append(f"derecha {t.dmg_right:.0f}%")
-    if t.dmg_centre > 5: parts.append(f"centro {t.dmg_centre:.0f}%")
-    return parts
+            _avisar(radio.aviso_bloqueo(_memoria, rueda, time.time(), _pasa(t)), ttl=8)
 
 
 def _damage_verdict(t: Telemetry) -> str:
-    """¿Sigue el coche para afuera o toca boxes? (escala AC 0-100)"""
-    worst = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
-    if worst >= DAMAGE_BOX or t.dmg_centre >= DAMAGE_CENTRE_BOX:
-        return "Daño grave: entra a boxes a reparar."
-    if worst >= DAMAGE_WARN:
-        return "Puedes seguir con cuidado. Considera boxes si empeora."
-    return ""
+    """'box' | 'seguir' | '' (escala AC 0-100)."""
+    return radio.veredicto_dano((t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre))
 
 
 def _check_damage_alert(t: Telemetry) -> None:
@@ -2031,39 +2005,32 @@ def _check_damage_alert(t: Telemetry) -> None:
     Se llama también en vuelta 0 y con el coche parado: antes
     `_check_proactive_alerts` salía con `t.lap < 1 or t.speed < 2` y un golpe
     en la vuelta de salida (o quedarse parado tras chocar) no decía nada."""
-    global _prev_dmg_max, _prev_dmg_parts, _crash_idx, _session_crash_count
+    global _prev_dmg_max, _prev_dmg_parts, _session_crash_count
     cur = (t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
     # Si el auto YA venía dañado (p. ej. izquierda 82%) y otro golpe sube el
     # morro de 28% a 59%, el máximo global no cambia; comparar por pieza para
     # no tragarse ese segundo impacto.
     prev = _prev_dmg_parts if _prev_dmg_max > 0 else (0.0, 0.0, 0.0, 0.0, 0.0)
     max_dmg = max(cur)
-    dmg_spike = max(c - p for c, p in zip(cur, prev))
-    if dmg_spike >= 15.0 and _can_alert("crash_reaction"):
-        parts = _damage_parts(t)
-        tmpl = _CRASH_TEMPLATES[_crash_idx % len(_CRASH_TEMPLATES)]
-        _crash_idx += 1
+    subidas = [c - p for c, p in zip(cur, prev)]
+    ahora = time.time()
+    if max(subidas) >= 15.0 and _can_alert("crash_reaction"):
         _session_crash_count += 1
-        desc = ', '.join(parts) or 'general'
-        verdict = _damage_verdict(t) or "¿Cómo responde el coche, Julián?"
-        _say(f"{tmpl} {desc}. {verdict}", priority=1)
-        # El mismo golpe no debe repetirse 6 s después como "daño acumulado".
-        with _alert_times_lock:
-            _alert_times["damage"] = time.time()
-    elif max_dmg > DAMAGE_WARN and _can_alert("damage"):
-        parts = _damage_parts(t)
-        if parts:
-            verdict = _damage_verdict(t) or "Siente si el coche cambió de comportamiento."
-            _say(f"Daño acumulado — {', '.join(parts)}. {verdict}", priority=1)
+        zona = radio.ZONAS_DANO[subidas.index(max(subidas))]
+        _avisar(radio.aviso_dano(_memoria, zona, _damage_verdict(t) or "leve", True, ahora), ttl=90)
+    elif max_dmg > DAMAGE_WARN:
+        zona = radio.ZONAS_DANO[cur.index(max_dmg)]
+        _avisar(radio.aviso_dano(_memoria, zona, _damage_verdict(t) or "seguir", False, ahora))
+    elif max_dmg < 5:
+        _avisar(radio.dano_reparado(_memoria))
     _prev_dmg_max = max_dmg
     _prev_dmg_parts = cur
 
 
 def _check_proactive_alerts():
-    global _prev_position
+    global _prev_position, _pos_dicha
     with _lock:
-        t    = _current
-        laps = list(_lap_history)
+        t = _current
 
     if not _connected or not _is_timed_session(t.session) or not t.track:
         return
@@ -2074,72 +2041,23 @@ def _check_proactive_alerts():
             _check_damage_alert(t)
         return
 
-    # ── Fuel — rule-based, no LLM ──────────────────────────────────────────────
-    if t.fuel_laps > 0:
-        if t.fuel_laps <= FUEL_LAPS_CRIT and _can_alert("fuel_crit"):
-            _say(f"¡Julián, combustible crítico — {t.fuel_laps:.1f} vueltas! Box ahora o siguiente.", priority=1)
-        elif t.fuel_laps <= FUEL_LAPS_WARN and _can_alert("fuel_warn"):
-            _say(f"Combustible bajo — {t.fuel_laps:.1f} vueltas. Prepara la estrategia de pit.")
+    pasa, ahora = _pasa(t), time.time()
 
-    # ── Tyre temps — dynamic range from car profile ────────────────────────────
-    tlo, thi = _parse_tyre_range(t.car)
-    temps = [t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr]
-    labels = ["delantera izq", "delantera der", "trasera izq", "trasera der"]
-    hot   = max(temps)
-    cold  = min(t for t in temps if t > 0) if any(t > 0 for t in temps) else 0.0
-    hot_lbl = labels[temps.index(hot)]
-    if hot > 0:
-        if hot > thi + 10 and _can_alert("tyre_crit"):
-            _say(f"Neumático {hot_lbl} a {hot:.0f}°C — sobrecalentamiento. Reduce el ataque en curvas.", priority=1)
-        elif hot > thi and _can_alert("tyre_warn"):
-            _say(f"Temperatura {hot_lbl} en {hot:.0f}°C, fuera del rango óptimo. Cuida las curvas lentas.")
-    if cold > 0 and cold < tlo * 0.85 and t.lap >= 1 and _can_alert("tyre_cold"):
-        _say(f"Gomas frías — {cold:.0f}°C. Dale dos vueltas antes de atacar los límites.")
-
-    # ── Tyre wear ───────────────────────────────────────────────────────────────
-    min_wear = min(t.tyre_wear_fl, t.tyre_wear_fr, t.tyre_wear_rl, t.tyre_wear_rr)
-    if 0 < min_wear < TYRE_WEAR_WARN and _can_alert("tyre_wear"):
-        laps_est = f"{t.fuel_laps:.0f}" if t.fuel_laps > 0.5 else "pocas"
-        _say(f"Desgaste al límite — {min_wear:.0f}% restante. Considera pit en {laps_est} vueltas.")
-
-    # ── Damage ── crash spike vs. accumulated (ver _check_damage_alert) ────────
+    # Seguridad primero; todo sale de la telemetría, sin LLM.
     _check_damage_alert(t)
+    _avisar(radio.aviso_combustible(_memoria, t.fuel_laps, _faltan_vueltas(t), ahora, pasa))
+    temps = (t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr)
+    _avisar(radio.aviso_gomas(_memoria, temps, *_parse_tyre_range(t.car), ahora, pasa))
+    _avisar(radio.aviso_desgaste(
+        _memoria, min(t.tyre_wear_fl, t.tyre_wear_fr, t.tyre_wear_rl, t.tyre_wear_rr), ahora, pasa))
 
-    # ── Dirty move — rule-based (race only) ────────────────────────────────────
+    # ── Pérdida de dos o más puestos de golpe (solo carrera) ───────────────
     if _prev_position > 0 and t.position > 0 and t.session == 2:
-        pos_lost = t.position - _prev_position
-        if pos_lost >= 2 and _can_alert("dirty_move"):
-            aggressor = _get_driver_name(t.position - 1, "el rival")
-            _say(f"¡Perdiste {pos_lost} puestos de golpe! Posible contacto de {aggressor}. Mantén la cabeza fría, Julián.", priority=1)
+        if t.position - _prev_position >= 2 and pasa(radio.NORMAL) and _can_alert("dirty_move"):
+            _pos_dicha = t.position          # que la vuelta no lo repita
+            _say(_memoria.frase("puestos", n=radio.ordinal(t.position)))
     _prev_position = t.position
 
-    # ── Rival pace drop — rule-based ────────────────────────────────────────────
-    # UNA vez por vuelta: antes comparaba el mismo par de vueltas cada 30 s
-    # y en Spa lo repitió 7 veces en la misma vuelta.
-    global _pace_drop_lap
-    if len(laps) >= 2 and laps[-1].lap != _pace_drop_lap:
-        _pace_drop_lap = laps[-1].lap
-        delta = laps[-1].time_ms - laps[-2].time_ms
-        if delta > RIVAL_CLOSE_LAP * 1000 and _can_alert("rival_close"):
-            _say(f"Esa vuelta fue {delta/1000:.1f} segundos más lenta que la anterior. Recupera el ritmo.",
-                 ttl=40)
-
-    # ── Pit window — rule-based ─────────────────────────────────────────────────
-    _check_pit_window(t, laps)
-
-
-def _check_pit_window(t: Telemetry, laps: list):
-    if t.session != 2 or t.lap < 3 or not laps:  # pit window only in race
-        return
-    if not _can_alert("pit_window"):
-        return
-    fpl = [r.fuel_used for r in laps if r.fuel_used > 0.05]
-    if not fpl:
-        return
-    avg_fpl = sum(fpl) / len(fpl)
-    laps_on_fuel = t.fuel / avg_fpl if avg_fpl > 0 else 99
-    if 2.0 <= laps_on_fuel <= 4.0:
-        _say(f"Ventana de pit abierta — {laps_on_fuel:.1f} vueltas de combustible. ¿Entras esta vuelta o la siguiente?")
 
 # ─── Mid-lap projection ──────────────────────────────────────────────────────────
 
@@ -2147,7 +2065,8 @@ def _project_lap_time():
     """Called when crossing zone 10 (~50%) and zone 15 (~75%). Projects final lap time."""
     with _lock:
         t = _current
-    if t.best_lap_ms < 30000 or not _is_timed_session(t.session):
+    if (_nivel_radio != "entrenador" or t.best_lap_ms < 30000
+            or not _is_timed_session(t.session)):
         return
     with _zone_lock:
         completed = sum(v for v in _zone_cur_lap if v is not None)
@@ -2163,78 +2082,21 @@ def _project_lap_time():
     delta     = projected - (t.best_lap_ms / 1000)
     if abs(delta) < 0.04:              # too small to mention
         return
-    if not _can_alert("midlap_proj"):
+    if -0.1 <= delta <= 0.3 or not _pasa(t)(radio.DETALLE) or not _can_alert("midlap_proj"):
         return
     # Corto y que caduque: una proyección dicha 20 s después ya es otra vuelta.
-    if delta < -0.1:
-        _say(f"Vas {abs(delta):.1f} más rápido que tu mejor vuelta.", ttl=12)
-    elif delta > 0.3:
-        _say(f"Vas {delta:.1f} por detrás de tu mejor vuelta.", ttl=12)
+    clave = "proy_mejor" if delta < 0 else "proy_peor"
+    _say(_memoria.frase(clave, n=radio.diferencia(delta)), ttl=12)
 
 
 # ─── Session briefing ────────────────────────────────────────────────────────────
 
 def _session_briefing(t: Telemetry):
-    """Briefing for any session start — adapts to Practice / Qualifying / Race / Hotlap."""
-    sname = _session_name(t.session)
-
-    if t.session == 2:
-        # Race: rich setup briefing with car + track knowledge
-        setup_ctx, car_type, car_label = _get_setup_context(
-            car_id=t.car, track_id=t.track, track_layout=t.track_layout,
-            fuel_loaded=t.fuel, tyre_compound=t.tyre_compound,
-            time_left=t.time_left, track_len_m=t.track_len,
-        )
-        mem_ctx = victor_memory.context_block(t.track, t.car)
-        prompt = (
-            f"PRE-CARRERA:\n{setup_ctx}\n"
-            + (f"\n{mem_ctx}\n" if mem_ctx else "\n")
-            + f"En EXACTAMENTE 2 oraciones, da:\n"
-            f"1) Ajuste específico de alerón trasero + presiones de neumáticos para esta combinación coche-pista.\n"
-            f"2) Si el combustible cargado es suficiente y si el compuesto es el correcto para la pista."
-        )
-        r = _groq(prompt, max_tokens=130, allow_local=True)
-        if r:
-            _say(f"Briefing de pre-carrera. {r}")
-        else:
-            _say(f"Carrera en {t.track}. Llevas {t.fuel:.0f} litros. "
-                 + (mem_ctx.splitlines()[0] if mem_ctx else "Vamos, a por ello."))
-
-    elif t.session == 1:
-        # Qualifying: push mode, tyre strategy, traffic avoidance
-        time_min = int(t.time_left / 60) if t.time_left > 0 else "?"
-        prompt = (
-            f"CLASIFICACIÓN en {t.track} — {time_min} minutos disponibles.\n"
-            f"Coche: {t.car}. Compuesto: {t.tyre_compound or 'no cargado'}.\n"
-            f"En 2 frases máximo: cuándo salir a hacer la vuelta rápida (gestión del tráfico y "
-            f"temperatura de gomas), y el foco técnico clave para la vuelta de clasificación en esta pista."
-        )
-        r = _groq(prompt, max_tokens=110, allow_local=True)
-        if r:
-            _say(f"Clasificación. {r}")
-
-    elif t.session == 0:
-        # Practice: track learning, baseline lap, tyre warm-up
-        time_min = int(t.time_left / 60) if t.time_left > 0 else "?"
-        prompt = (
-            f"PRÁCTICA LIBRE en {t.track} — {time_min} minutos.\n"
-            f"Coche: {t.car}. Combustible: {t.fuel:.0f}L. Compuesto: {t.tyre_compound or 'no cargado'}.\n"
-            f"En 2 frases: qué priorizar en esta sesión de práctica (calentamiento, "
-            f"búsqueda de límites, ajuste de setup) y una referencia de ritmo esperado."
-        )
-        r = _groq(prompt, max_tokens=110, allow_local=True)
-        if r:
-            _say(f"Práctica. {r}")
-
-    elif t.session in (3, 4):
-        # Hotlap / Time Attack: max push, zero traffic
-        prompt = (
-            f"HOTLAP / TIME ATTACK en {t.track}. Coche: {t.car}.\n"
-            f"En 1 frase: el punto técnico más importante para una vuelta rápida en esta pista."
-        )
-        r = _groq(prompt, max_tokens=80, allow_local=True)
-        if r:
-            _say(r)
+    """UNA frase con algo útil (combustible o lo que se sabe de él), o nada.
+    Sin LLM: nada de alerones ni presiones inventadas."""
+    texto = radio.briefing(victor_memory.entrada(t.track, t.car), t.fuel_laps, _faltan_vueltas(t))
+    if texto:
+        _say(texto, ttl=60)
 
 
 # ─── Lap announcement ────────────────────────────────────────────────────────────
@@ -2243,131 +2105,71 @@ _prev_best_lap_ms = 0.0
 
 
 def _announce_lap(lap_num: int, time_ms: float, fuel_used: float, pos: int):
+    """Fin de vuelta sin LLM y solo si hay algo que decir."""
     if time_ms < 30000:
         return
 
     with _lock:
         t = _current
+        tiempos = [r.time_ms for r in _lap_history][-4:]
 
-    global _prev_best_lap_ms
-    lap_s  = time_ms / 1000
+    global _prev_best_lap_ms, _pos_dicha, _deltas_previos
     # Récord SOLO si mejora una vuelta ANTERIOR. AC ya pone best_lap_ms = esta
-    # vuelta al cruzar la meta, así que la vuelta 1 salía siempre "récord
-    # personal" y el LLM lo repetía.
+    # vuelta al cruzar la meta, así que la vuelta 1 salía siempre "récord".
     if lap_num <= 1:
         _prev_best_lap_ms = 0.0
-    is_pb  = _prev_best_lap_ms > 0 and time_ms < _prev_best_lap_ms
-    _prev_best_lap_ms = time_ms if _prev_best_lap_ms <= 0 else min(_prev_best_lap_ms, time_ms)
-    lap_str = _fmt_lap(time_ms)
-    nat_p  = _natural_position(pos, t.cars)
+    previo = _prev_best_lap_ms
+    _prev_best_lap_ms = time_ms if previo <= 0 else min(previo, time_ms)
 
-    # Sector deltas (official 3 sectors)
-    sector_note = ""
-    if len(t.last_splits) == len(t.best_splits) == 3 and t.last_splits:
-        deltas_ms  = [t.last_splits[i] - t.best_splits[i] for i in range(3)]
-        total_delta = sum(deltas_ms) / 1000
-        worst_s     = max(range(3), key=lambda i: deltas_ms[i])
-        sector_note = (
-            f" Total {total_delta:+.2f}s vs mejor. Sector {worst_s+1} es donde más se pierde "
-            f"({deltas_ms[worst_s]/1000:+.2f}s)."
-        )
-
-    fuel_note  = f" Consumo: {fuel_used:.2f}L." if fuel_used > 0.05 else ""
-    pb_note    = " VUELTA RÁPIDA — nuevo récord personal." if is_pb else ""
-    motivation = " Motiva a Julián con una frase de celebración genuina." if is_pb else ""
-
-    # Mini-sector coaching hint (if we have enough zone data)
-    zone_coaching = ""
+    deltas = None
+    if len(t.last_splits) == len(t.best_splits) == 3:
+        deltas = [t.last_splits[i] - t.best_splits[i] for i in range(3)]
+    zona = None
     with _zone_lock:
-        deltas = list(_last_zone_deltas)
-    if deltas and lap_num >= 3 and _can_alert("coaching"):
-        cp = _coaching_prompt(t.track, deltas)
-        if cp:
-            zone_coaching = f"\n\n{cp}"
+        if _last_zone_deltas and _last_zone_deltas[0][0] >= 0.2 and lap_num >= 3:
+            perdida, idx = _last_zone_deltas[0]
+            zona = (_zone_label_for(t.track, idx), perdida)
 
-    if t.session == 1:
-        # Qualifying: focus on sector improvement, not fuel/position
-        lap_ctx = (
-            f"CLASIFICACIÓN — Vuelta {lap_num} en {lap_str}.{pb_note}{sector_note}"
-            f" Di el tiempo y UN ajuste concreto de pilotaje para la próxima vuelta.{motivation}"
-        )
-    elif t.session in (3, 4):
-        # Hotlap: pure coaching
-        lap_ctx = (
-            f"HOTLAP — Vuelta {lap_num} en {lap_str}.{pb_note}{sector_note}"
-            f" Un consejo técnico concreto para mejorar.{motivation}"
-        )
-    else:
-        # Practice or Race
-        lap_ctx = (
-            f"Vuelta {lap_num} completada en {lap_str}.{pb_note}{sector_note}{fuel_note}"
-            f" {nat_p}. Di el tiempo y la posición EXACTOS de estos datos y una táctica breve."
-            f" Máximo 2 frases cortas. No digas récord si no está indicado arriba.{motivation}"
-        )
-    prompt = f"{lap_ctx}\n{_ctx()}{zone_coaching}"
-    r = _groq(prompt, max_tokens=140)
-    if not r:
-        r = f"Vuelta {lap_num}, {_fmt_lap(time_ms)}.{' Vuelta rápida.' if is_pb else ''} {nat_p.capitalize()}."
-    _say(r)
+    delante, detras = _rivales(t, al_cruzar=True)
+    candidatos = radio.fin_de_vuelta(
+        sesion=t.session, vuelta=lap_num, tiempo_ms=time_ms, mejor_previo_ms=previo,
+        mejor_ms=previo, posicion=pos, posicion_dicha=_pos_dicha,
+        rivales=[r for r in (delante, detras) if r], deltas=deltas,
+        deltas_previos=_deltas_previos, tiempos=tiempos, nivel=_nivel_radio,
+        cada=cfg.LAP_TIME_EVERY, zona=zona)
+    aviso = radio.elegir(_memoria, candidatos, time.time(), _pasa(t))
+    # Lo que se calla se descarta: la posición se da por contada igual.
+    _pos_dicha, _deltas_previos = pos, deltas
+    if aviso:
+        _say(aviso.texto, ttl=20)
 
-    # Gap mode: say gaps after lap announcement
-    if _gap_mode and t.cars_data and t.lap >= 2:
-        gap_info = _gap_desc(t)
-        if gap_info:
-            _say(gap_info.capitalize() + ".")
+    # Gap mode: lo pidió él, así que se dice aunque haya pelea.
+    if _gap_mode and t.lap >= 2 and (delante or detras):
+        _say(radio.responder("gap", _foto(t)).texto, ttl=20)
 
 
 # ─── Post-race debrief ───────────────────────────────────────────────────────────
 
 def _post_race_debrief(t: Telemetry, laps: list):
-    """Full debrief at race end — WEC/endurance engineer style."""
+    """Al final: el resultado y UNA cosa por mejorar. Sin LLM."""
     if not laps:
         return
-
-    total_laps  = len(laps)
-    best_lap_ms = min((r.time_ms for r in laps if r.time_ms > 0), default=0)
-    avg_lap_ms  = sum(r.time_ms for r in laps if r.time_ms > 0) / total_laps if total_laps else 0
-    total_fuel  = sum(r.fuel_used for r in laps if r.fuel_used > 0)
-    avg_fuel    = total_fuel / total_laps if total_laps else 0
-    final_pos   = laps[-1].pos if laps else t.position
-
-    # Identify stint pace trend (first vs last 3 laps)
-    pace_note = ""
-    if total_laps >= 6:
-        early = [r.time_ms for r in laps[:3] if r.time_ms > 0]
-        late  = [r.time_ms for r in laps[-3:] if r.time_ms > 0]
-        if early and late:
-            diff = (sum(late)/len(late) - sum(early)/len(early)) / 1000
-            pace_note = f" Ritmo: {'degradación' if diff > 0.2 else 'consistente'} ({diff:+.2f}s al final vs inicio)."
-
+    validas = [r.time_ms for r in laps if r.time_ms > 0]
+    best_lap_ms = min(validas, default=0)
+    final_pos = laps[-1].pos or t.position
+    caida = 0.0
+    if len(validas) >= 6:
+        caida = (sum(validas[-3:]) - sum(validas[:3])) / 3000.0
     with _zone_lock:
         zone_d = list(_last_zone_deltas)
+    zona = _zone_label_for(t.track, zone_d[0][1]) if zone_d else ""
 
-    zone_note = ""
-    if zone_d:
-        worst_zone = _zone_label_for(t.track, zone_d[0][1])
-        zone_note  = f" Zona con más pérdida de tiempo: {worst_zone} (+{zone_d[0][0]:.2f}s/v)."
+    texto = radio.debrief(final_pos, zona, zone_d[0][0] if zone_d else 0.0, caida)
+    _say(texto, ttl=60)
 
-    prompt = (
-        f"DEBRIEF POST-CARRERA — {t.track.upper()}:\n"
-        f"  Vueltas: {total_laps} | Posición final: {_natural_position(final_pos, t.cars)}\n"
-        f"  Mejor vuelta: {best_lap_ms/1000:.3f}s | Media: {avg_lap_ms/1000:.3f}s\n"
-        f"  Combustible total: {total_fuel:.1f}L | Media: {avg_fuel:.2f}L/v\n"
-        f"{pace_note}{zone_note}\n\n"
-        f"Da un debrief de ingeniero WEC en 3 frases: resultado, punto fuerte del stint y qué mejorar."
-    )
-    r = _groq(prompt, max_tokens=160, allow_local=True)
-    if r:
-        _say(f"Debrief de carrera. {r}")
-    else:
-        _say(f"Carrera terminada. {_natural_position(final_pos, t.cars).capitalize()}. "
-             f"Mejor vuelta {_fmt_lap(best_lap_ms)}, {total_laps} vueltas.")
+    victor_memory.record_debrief(t.track, t.car, best_lap_ms=best_lap_ms,
+                                 worst_zone_label=zona, debrief_note=texto)
 
-    victor_memory.record_debrief(
-        t.track, t.car, best_lap_ms=best_lap_ms,
-        worst_zone_label=_zone_label_for(t.track, zone_d[0][1]) if zone_d else "",
-        debrief_note=r[:200] if r else "",
-    )
 
 # ─── Respuestas sin LLM ───────────────────────────────────────────────────────────
 
@@ -2379,45 +2181,8 @@ def _fmt_lap(ms: float) -> str:
 
 
 def _local_reply(kind: str, t: Telemetry) -> str:
-    """Respuesta determinista desde la telemetría cuando no hay LLM."""
-    pos = _natural_position(t.position, t.cars).capitalize()
-    fuel = (f"Combustible {t.fuel:.1f} litros, unas {t.fuel_laps:.0f} vueltas."
-            if t.fuel > 0 and t.fuel_laps > 0 else
-            f"Combustible {t.fuel:.1f} litros." if t.fuel > 0 else "Sin dato de combustible.")
-    gaps = _gap_desc(t)
-    if kind == "fuel":
-        return fuel
-    if kind == "gap":
-        return (gaps.capitalize() + ".") if gaps else "No tengo datos de rivales ahora."
-    if kind == "pos":
-        return f"{pos}." + (f" {gaps.capitalize()}." if gaps else "")
-    if kind == "tyres":
-        wear = min(t.tyre_wear_fl, t.tyre_wear_fr, t.tyre_wear_rl, t.tyre_wear_rr)
-        return (f"Delanteras {t.tyre_fl:.0f} y {t.tyre_fr:.0f} grados, traseras {t.tyre_rl:.0f} y "
-                f"{t.tyre_rr:.0f}. Les queda {wear:.0f} por ciento de vida.")
-    if kind == "damage":
-        worst = max(t.dmg_front, t.dmg_rear, t.dmg_left, t.dmg_right, t.dmg_centre)
-        if worst < 1:
-            return "Sin daños, coche limpio."
-        verdict = _damage_verdict(t)
-        base = (f"Daño delante {t.dmg_front:.0f}, detrás {t.dmg_rear:.0f}, izquierda {t.dmg_left:.0f}, "
-                f"derecha {t.dmg_right:.0f}, centro {t.dmg_centre:.0f} por ciento.")
-        return base + (f" {verdict}" if verdict else "")
-    if kind == "pit":
-        if t.fuel_laps > 0:
-            return f"{fuel} Si no hay daño, alarga hasta que queden dos vueltas de margen."
-        return fuel
-    if kind == "sector":
-        if len(t.last_splits) == len(t.best_splits) == 3 and t.last_splits:
-            d = [(t.last_splits[i] - t.best_splits[i]) / 1000 for i in range(3)]
-            w = max(range(3), key=lambda i: d[i])
-            return f"Pierdes más en el sector {w+1}, {d[w]:+.2f} contra tu mejor."
-        return "Aún no tengo sectores completos."
-    # status / setup / free
-    base = f"{pos}. {fuel}" + (f" {gaps.capitalize()}." if gaps else "")
-    if kind in ("setup", "free"):
-        return "Sin conexión con el cerebro, te doy lo básico. " + base
-    return base
+    """Respuesta determinista desde la telemetría."""
+    return radio.responder(kind, _foto(t)).texto
 
 
 # ─── Voice command processor ─────────────────────────────────────────────────────
@@ -2431,7 +2196,10 @@ _STATUS_KW   = {"estado","update","qué pasa","cómo vamos","full status","dame 
 _FUEL_KW     = {"combustible","fuel","gasolina","nafta","cuánto fuel","cuántas vueltas","cuánto queda"}
 _GAP_KW      = {"gap","gaps","brecha","diferencia","cuánto le llevo","distancia","cuánto hay",
                 "el de adelante","el de delante","el de atrás","el de detrás","rival","rivales"}
-_TYRE_KW     = {"neumáticos","neumático","neomáticos","neumas","gomas","llantas","cauchos","ruedas",
+_GRADOS_KW   = {"grados","qué temperatura","a qué temperatura","temperaturas exactas"}
+_DELANTE_KW  = {"el de adelante","el de delante","de delante","de adelante"}
+_DETRAS_KW   = {"el de atrás","el de detrás","de atrás","de detrás"}
+_TYRE_KW     = {"grados","neumáticos","neumático","neomáticos","neumas","gomas","llantas","cauchos","ruedas",
                 "tires","tyres","temperatura","desgaste","presión"}
 _PIT_KW      = {"pit","pitstop","boxes","cuándo entro","ventana","estrategia","strategy"}
 _POS_KW      = {"posición","donde estoy","position","puesto","lugar","cómo voy"}
@@ -2469,7 +2237,7 @@ def _kw_hit(text: str, kws: set) -> bool:
 
 
 def _handle_voice(wav_path: str):
-    global _muted, _gap_mode
+    global _muted, _gap_mode, _nivel_radio, _ultimo_detalle
     if not _voice_lock.acquire(blocking=False):
         print("[STT] Procesando respuesta anterior — audio descartado.", flush=True)
         Path(wav_path).unlink(missing_ok=True)
@@ -2506,7 +2274,20 @@ def _handle_voice(wav_path: str):
 
         if hit(_GAP_MODE_KW):
             _gap_mode = True
-            _say("Gap mode activo. Te digo los gaps en cada vuelta.")
+            _say("Gap mode activo.")
+            return
+
+        # Nivel de charla y "más detalle": solo si la frase entera es la orden.
+        orden = radio.comando(text)
+        if orden == "detalle":
+            _say(_ultimo_detalle or "No hay nada que ampliar.")
+            return
+        if orden:
+            _nivel_radio = radio.ajustar_nivel(_nivel_radio, orden)
+            if orden == "mas":
+                _muted = False
+            _say({"importante": "Vale, solo lo importante.", "normal": "Vale, radio normal.",
+                  "entrenador": "Modo entrenador."}[_nivel_radio], priority=0)
             return
 
         n_words = len(_words(text))
@@ -2515,7 +2296,7 @@ def _handle_voice(wav_path: str):
         # Solo cuentan como orden si el comando es corto.
         if hit(_MUTE_STRONG_KW) or (n_words <= 2 and hit(_MUTE_KW)):
             _muted = True
-            _say("Entendido, me callo. Solo el spotter sigue activo.", priority=0)
+            _say("Me callo. Solo spotter y urgencias.", priority=0)
             return
 
         if hit(_UNMUTE_STRONG_KW) or (n_words <= 3 and hit(_UNMUTE_KW)):
@@ -2527,94 +2308,42 @@ def _handle_voice(wav_path: str):
             _say(_last_message if _last_message else "Sin mensajes previos.", priority=0)
             return
 
-        # ── Routed Groq queries with specific context ──
+        # ── Preguntas: datos = respuesta local; estrategia y abiertas = LLM ──
         with _lock:
             t = _current
-        ctx = _ctx()
 
-        if hit(_STATUS_KW):
-            kind = "status"
-            prompt = f"Estado completo de carrera solicitado por el piloto.\n{ctx}"
+        kind = next((k for k, kws in (
+            ("status", _STATUS_KW), ("fuel", _FUEL_KW), ("gap", _GAP_KW), ("tyres", _TYRE_KW),
+            ("pit", _PIT_KW), ("pos", _POS_KW), ("sector", _SECTOR_KW), ("damage", _DMG_KW),
+            ("setup", _SETUP_KW)) if hit(kws)), "free")
+        lado = "delante" if hit(_DELANTE_KW) else "detras" if hit(_DETRAS_KW) else ""
+        local = radio.responder(kind, _foto(t), pide_grados=hit(_GRADOS_KW), lado=lado)
+        respuesta, _ultimo_detalle = local.texto, local.detalle
 
-        elif hit(_FUEL_KW):
-            kind = "fuel"
-            fpl = []
-            with _lock:
-                fpl = [r.fuel_used for r in _lap_history if r.fuel_used > 0.05]
-            avg_fpl = sum(fpl)/len(fpl) if fpl else 0
-            prompt = (
-                f"Piloto pregunta por combustible. "
-                f"Fuel: {t.fuel:.1f}L ~{t.fuel_laps:.1f} vueltas. Consumo: {avg_fpl:.2f}L/v.\n{ctx}"
-            )
+        if kind in ("pit", "setup", "free"):
+            prompt = f"{_ctx()}\n\n"
+            if kind == "pit":
+                prompt += f"Conclusión de estrategia: {local.texto}\n"
+            elif kind == "setup":
+                prompt += _get_setup_context(t.car, t.track, t.track_layout, t.fuel,
+                                             t.tyre_compound, 0, t.track_len)[0] + "\n"
+            prompt += f"Pregunta del piloto: {text}"
+            # LLM local (CPU) solo donde aporta: preguntas abiertas y setup.
+            reply = _groq(prompt, max_tokens=80, allow_local=kind in ("free", "setup"))
+            corta = radio.recortar(reply, "respuesta")
+            if corta and kind != "setup" and radio.cifras_inventadas(corta, prompt):
+                print(f"[Piloto] cifra que no está en los datos, descartado: '{corta}'")
+                corta = None
+            if corta:
+                respuesta = corta
+                larga = radio.recortar(reply, "resumen")
+                if larga and larga != corta:
+                    _ultimo_detalle = larga
 
-        elif hit(_GAP_KW):
-            kind = "gap"
-            prompt = f"Piloto pregunta gaps con rivales. Describe de forma natural.\n{ctx}"
-
-        elif hit(_TYRE_KW):
-            kind = "tyres"
-            min_w = min(t.tyre_wear_fl,t.tyre_wear_fr,t.tyre_wear_rl,t.tyre_wear_rr)
-            prompt = (
-                f"Piloto pregunta neumáticos. "
-                f"FL{t.tyre_fl:.0f}°C FR{t.tyre_fr:.0f}°C RL{t.tyre_rl:.0f}°C RR{t.tyre_rr:.0f}°C. "
-                f"Vida restante mínima de las gomas: {min_w:.0f}% (100% = nuevas; preocupa por debajo de ~70%).\n{ctx}"
-            )
-
-        elif hit(_PIT_KW):
-            kind = "pit"
-            with _lock:
-                laps = list(_lap_history)
-            fpl = [r.fuel_used for r in laps if r.fuel_used > 0.05]
-            avg_fpl = sum(fpl)/len(fpl) if fpl else 0
-            prompt = (
-                f"Piloto pregunta estrategia de pit. "
-                f"Consumo promedio {avg_fpl:.2f}L/v. Fuel laps: {t.fuel_laps:.1f}. "
-                f"Vida restante mínima de las gomas {min(t.tyre_wear_fl,t.tyre_wear_fr,t.tyre_wear_rl,t.tyre_wear_rr):.0f}% (100% = nuevas).\n{ctx}"
-            )
-
-        elif hit(_POS_KW):
-            kind = "pos"
-            prompt = f"Piloto pregunta posición. {_natural_position(t.position, t.cars)}. {_gap_desc(t)}.\n{ctx}"
-
-        elif hit(_SECTOR_KW):
-            kind = "sector"
-            prompt = (
-                f"Piloto pregunta análisis de sectores. "
-                f"Última vuelta: {t.last_splits}, mejor: {t.best_splits}.\n{ctx}"
-            )
-
-        elif hit(_DMG_KW):
-            kind = "damage"
-            prompt = (
-                f"Piloto pregunta por daños. "
-                f"Frente:{t.dmg_front:.0f}% Trasero:{t.dmg_rear:.0f}% "
-                f"Izq:{t.dmg_left:.0f}% Der:{t.dmg_right:.0f}%. "
-                f"¿Daño significativo? ¿Hay que ir a boxes?\n{ctx}"
-            )
-
-        elif hit(_SETUP_KW):
-            kind = "setup"
-            prompt = (
-                f"Piloto pregunta ajustes de setup durante la carrera en {t.track}. "
-                f"¿Qué cambios de mapa o ajuste recomiendas? ¿Alerón, frenada?\n{ctx}"
-            )
-
-        else:
-            kind = "free"
-            prompt = f"{ctx}\n\nPregunta libre del piloto: {text}"
-
-        # LLM local (CPU) solo donde aporta: preguntas abiertas y setup.
-        reply = _groq(prompt, allow_local=kind in ("free", "setup"))
-        if not reply:
-            # Sin LLM (sin red, keys caídas, modelos retirados): Victor antes se
-            # quedaba CALLADO ante cualquier pregunta. Ahora responde con los
-            # datos crudos de telemetría — menos elegante, pero útil en pista.
-            reply = _local_reply(kind, t)
         # Para poder diagnosticar reportes de "Victor se demora" sin adivinar:
         # tiempo total desde que terminó de grabar hasta que hay respuesta lista.
-        print(f"[Piloto] respuesta lista en {time.monotonic()-_t0:.2f}s (transcripción + LLM)")
-        if reply:
-            _say(reply)
+        print(f"[Piloto] respuesta lista en {time.monotonic()-_t0:.2f}s")
+        _say(respuesta)
 
     finally:
         _voice_lock.release()
@@ -2726,11 +2455,13 @@ def _audio_worker():
                     arr = np.frombuffer(raw, dtype=np.int16)
                     event = gate.push(arr)
                     if event == "start":
+                        _pilot_talking.set()
                         frames = list(pre) + [raw]
                         print("[Mic] Grabando (VAD)...", flush=True)
                     elif event == "still_recording":
                         frames.append(raw)
                     elif event == "stop":
+                        _pilot_talking.clear()
                         frames.append(raw)
                         if len(frames) * CHUNK_FRAMES / RATE >= 0.35:
                             _save_wav(frames, SAMPLE_W, RATE)
@@ -2752,6 +2483,7 @@ def _audio_worker():
                         voice_run += 1
                         if voice_run >= MIN_VOICE_CHUNKS:
                             recording     = True
+                            _pilot_talking.set()
                             frames        = list(pre)
                             silence_start = None
                             voice_run     = 0
@@ -2771,13 +2503,16 @@ def _audio_worker():
                             else:
                                 print("[Mic] Grabación muy corta, descartada.")
                             recording = False; frames = []; silence_start = None; pre.clear()
+                            _pilot_talking.clear()
                     if len(frames) * CHUNK_FRAMES / RATE >= MAX_REC_SECS:
                         _save_wav(frames, SAMPLE_W, RATE)
                         recording = False; frames = []; silence_start = None; pre.clear()
+                        _pilot_talking.clear()
 
         except Exception as e:
             print(f"[Mic] Error: {e}")
         finally:
+            _pilot_talking.clear()
             try:
                 proc.terminate()
                 proc.wait(timeout=2)
@@ -2800,7 +2535,7 @@ def _save_wav(frames: list[bytes], sw: int, rate: int = SAMPLE_RATE):
 # ─── Main ────────────────────────────────────────────────────────────────────────
 
 def main():
-    global _car_db, _pre_race_done, _audio_check_done, _race_finished
+    global _car_db, _pre_race_done, _race_finished
     print("=" * 60)
     print("  VICTOR — AC Race Engineer v7")
     print("  Pre-race | Spotter | Strategy | Damage | Voice | Memoria")
@@ -2860,12 +2595,6 @@ def main():
                 _pre_race_done = True
                 threading.Thread(target=_session_briefing, args=(t,), daemon=True).start()
 
-            # Audio check — fires once when car moves at race start
-            if _race_started and not _audio_check_done:
-                _audio_check_done = True
-                if t.session == 2:
-                    _say("¡Carrera en marcha!", priority=1)
-
             # Lap completion
             if cur_lap > last_lap_announced and cur_lap > 0:
                 if last_lap_announced > 0 and last_ms > 30000:
@@ -2905,7 +2634,8 @@ def main():
                     # Uno por vez, el más urgente primero, y solo si cabe en la
                     # recta que queda por delante.
                     keep.sort(key=lambda m: (m[0], m[2]))
-                    if keep and _can_talk(keep[0][1]):
+                    if (keep and not (keep[0][0] >= 2 and _pilot_talking.is_set())
+                            and _can_talk(keep[0][1])):
                         pri, txt = keep[0][0], keep[0][1]
                         keep = keep[1:]
                         _tts_pq.put((pri, txt))

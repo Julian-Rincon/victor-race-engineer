@@ -74,6 +74,11 @@ def record_session_patterns(track: str, car: str, *, laps: int,
     save(mem)
 
 
+def entrada(track: str, car: str) -> dict:
+    """Lo guardado de esta combinación pista+coche ({} si no hay historial)."""
+    return load().get(_key(track, car), {})
+
+
 def context_block(track: str, car: str) -> str:
     """Bloque de texto para inyectar en el prompt de briefing de sesión. Vacío si
     no hay historial para esta combinación pista+coche."""
