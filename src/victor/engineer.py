@@ -1053,38 +1053,6 @@ def _zone_label_for(track: str, zone_idx: int) -> str:
     return f"zona del {int(zone_start*100)}-{int(zone_end*100)}% del circuito"
 
 
-def _gap_trend(car_idx: int, current_gap: float) -> str:
-    """Return trend string like ', cerrando 0.3s' or '' if not enough history."""
-    with _gap_snaps_lock:
-        hist = list(_gap_snapshots.get(car_idx, []))
-    if len(hist) < 2:
-        return ""
-    delta = current_gap - hist[-1]   # positive = gap growing, negative = closing
-    if abs(delta) < 0.08:
-        return ""
-    return f", {'cerrando' if delta < 0 else 'alejando'} {abs(delta):.1f}s"
-
-
-def _gap_desc(t: Telemetry) -> str:
-    """Natural language gap description with lap-over-lap trend."""
-    if not t.cars_data:
-        return ""
-    ahead  = next((c for c in t.cars_data if c.get("race_pos", 99) == t.position - 1), None)
-    behind = next((c for c in t.cars_data if c.get("race_pos", 99) == t.position + 1), None)
-    parts  = []
-    if ahead:
-        g     = _gap_seconds(t, ahead)
-        name  = (ahead.get("driver_name") or _get_driver_name(t.position - 1, "el de adelante")).split()[0]
-        trend = _gap_trend(ahead.get("idx", -1), g)
-        parts.append(f"{name} encima{trend}" if g < 0.5 else f"{name} a {g:.1f}s{trend}")
-    if behind:
-        g     = _gap_seconds(t, behind)
-        name  = (behind.get("driver_name") or _get_driver_name(t.position + 1, "el de atrás")).split()[0]
-        trend = _gap_trend(behind.get("idx", -1), g)
-        parts.append(f"{name} encima por detrás{trend}" if g < 0.5 else f"{name} a {g:.1f}s detrás{trend}")
-    return ", ".join(parts)
-
-
 def _ref_lap_ms(t: Telemetry) -> float:
     return t.best_lap_ms if t.best_lap_ms > 30000 else t.last_lap_ms
 

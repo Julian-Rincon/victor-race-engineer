@@ -1,12 +1,9 @@
-"""Features de Victor — tiering LLM, gomas por compuesto, braking zones, gap con
-tendencia, proyección de vuelta, modo mando, rotación de crash.
+"""Features de Victor — tiering LLM, gomas por compuesto, braking zones, proyección de vuelta, modo mando, rotación de crash.
 
 Migrado a pytest 2026-08-28 (antes: script standalone con check()/prints).
 No necesita AC ni audio real.
 """
 from __future__ import annotations
-
-import collections
 
 import pytest
 
@@ -53,13 +50,6 @@ def no_groq(victor, monkeypatch):
 
 def _texts(spoken):
     return [txt for _pri, txt in spoken]
-
-
-def _rival_telemetry(eng):
-    t = eng.Telemetry(speed=150, spline=0.50, track_len=4326, position=4,
-                      cars=10, track="ks_red_bull_ring")
-    t.cars_data = [{"idx": 5, "race_pos": 3, "speed": 148, "spline": 0.47, "driver_name": "Torres"}]
-    return t
 
 
 # ─── 1. LLM tiering — alertas proactivas son rule-based ───────────────────────
@@ -185,31 +175,6 @@ def test_deferred_messages_drain_on_leaving_braking_zone(victor, spoken):
     for pri, txt, *_ in msgs:
         victor._tts_pq.put((pri, txt))
     assert any("diferido" in t for t in _texts(spoken)), _texts(spoken)
-
-
-# ─── 4. Gap con tendencia ────────────────────────────────────────────────────
-
-def test_gap_trend_closing(victor):
-    victor._gap_snapshots[5] = collections.deque([4.0, 3.2], maxlen=5)
-    trend = victor._gap_trend(5, 2.5)  # last 3.2 -> delta -0.7
-    assert "cerrando" in trend
-
-
-def test_gap_trend_opening(victor):
-    victor._gap_snapshots[7] = collections.deque([1.2, 1.8], maxlen=5)
-    trend = victor._gap_trend(7, 2.4)  # last 1.8 -> alejando
-    assert "alejando" in trend
-
-
-def test_gap_trend_empty_without_history(victor):
-    assert victor._gap_trend(99, 3.0) == ""
-
-
-def test_gap_desc_includes_trend(victor):
-    t = _rival_telemetry(victor)
-    victor._gap_snapshots[5] = collections.deque([4.0, 3.2, 2.5], maxlen=5)
-    desc = victor._gap_desc(t)
-    assert "cerrando" in desc or "alejando" in desc, desc
 
 
 # ─── 5. Mid-lap projection ───────────────────────────────────────────────────
