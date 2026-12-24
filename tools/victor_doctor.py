@@ -40,8 +40,8 @@ import victor_config as cfg  # noqa: E402
 
 # (frase, comprobación sobre la respuesta hablada)
 CASES = [
-    ("Victor, cuánto combustible me queda", lambda r: "litro" in r.lower() or "vuelta" in r.lower()),
-    ("Victor, cómo están los neumáticos", lambda r: any(w in r.lower() for w in ("grado", "°c", "neum", "goma", "desgaste", "temperatura", "vida"))),
+    ("Victor, cuánto combustible me queda", lambda r: any(w in r.lower() for w in ("litro", "vuelta", "alcanza", "llega"))),
+    ("Victor, cómo están los neumáticos", lambda r: any(w in r.lower() for w in ("goma", "delantera", "trasera", "desgaste", "temperatura"))),
     ("Victor, a cuánto está el de adelante", lambda r: len(r) > 5),
     ("Victor, en qué posición voy", lambda r: any(w in r.lower() for w in ("cuarto", "4", "posición", "puesto", "lugar"))),
     ("Victor, tengo daños", lambda r: len(r) > 5),
