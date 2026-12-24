@@ -303,6 +303,12 @@ class Memoria:
             return True
         return False
 
+    def caducar(self, clave: str, critico: int) -> None:
+        """Ya no pasa nada: lo que se avisó como menor se olvida sin anunciarlo."""
+        previo = self._dicho.get(clave)
+        if previo and 0 < previo[0] < critico:
+            del self._dicho[clave]
+
     def reset(self) -> None:
         self._dicho.clear()
 
@@ -322,8 +328,9 @@ def _emitir(m: Memoria, pasa: Callable[[int], bool], importancia: int, clave: st
     return Aviso(importancia, m.frase(frase, **datos), clave)
 
 
-def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str) -> Optional[Aviso]:
-    if pasa(IMPORTANTE) and m.resuelto(clave):
+def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str,
+                 critico: int = 2) -> Optional[Aviso]:
+    if pasa(IMPORTANTE) and m.resuelto(clave, critico):
         return Aviso(IMPORTANTE, m.frase(frase), clave)
     return None
 
@@ -470,13 +477,17 @@ def _zona(danos) -> str:
     return _ZONA_DICHA[ZONAS_DANO[max(range(5), key=lambda i: danos[i])]]
 
 
+_DANO_BOX_NIVEL = 3          # en la memoria: 1 leve, 2 seguir, 3 a boxes
+
+
 def aviso_dano(m: Memoria, zona: str, veredicto: str, choque: bool = True,
                ahora: float = 0.0) -> Optional[Aviso]:
     """Un golpe nuevo (`choque`) se dice siempre; el daño que sigue ahí, solo
     si empeoró o pasó mucho."""
     box = veredicto == "box"
     zona = _ZONA_DICHA.get(zona, zona)
-    nuevo = m.decir("dano", 2 if box else 1, ahora, _REARME["dano"])
+    gravedad = _DANO_BOX_NIVEL if box else 2 if veredicto == "seguir" else 1
+    nuevo = m.decir("dano", gravedad, ahora, _REARME["dano"])
     if not (choque or nuevo):
         return None
     if box:
@@ -489,7 +500,11 @@ def aviso_dano(m: Memoria, zona: str, veredicto: str, choque: bool = True,
 
 
 def dano_reparado(m: Memoria, pasa: Callable[[int], bool] = _si) -> Optional[Aviso]:
-    return _normalizado(m, pasa, "dano", "dano_reparado")
+    """Se anuncia solo si se mandó a boxes."""
+    aviso = _normalizado(m, pasa, "dano", "dano_reparado", _DANO_BOX_NIVEL)
+    if aviso is None:
+        m.caducar("dano", _DANO_BOX_NIVEL)
+    return aviso
 
 
 def aviso_bloqueo(m: Memoria, rueda: str, ahora: float,

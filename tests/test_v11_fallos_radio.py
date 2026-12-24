@@ -200,3 +200,29 @@ def test_bandera_azul_sin_nombre(eng, spoken, monkeypatch):
     eng._run_spotter(t)
     azules = [x for _, x in spoken if x.startswith("Bandera azul")]
     assert azules == ["Bandera azul — cede al líder, viene por detrás."]
+
+
+# ─── 7. El daño que empeora de leve a moderado se dice ───────────────────────
+
+def test_dano_de_leve_a_moderado_se_dice():
+    m = radio.Memoria()
+    assert radio.aviso_dano(m, "delante", "leve", choque=True, ahora=0)
+    a = radio.aviso_dano(m, "delante", "seguir", choque=False, ahora=60)
+    assert a and ("Puedes seguir" in a.texto or "con cuidado" in a.texto)
+    b = radio.aviso_dano(m, "delante", "box", choque=False, ahora=70)
+    assert b and b.importancia == radio.CRITICO
+
+
+def test_coche_reparado_solo_se_anuncia_tras_haber_mandado_a_boxes():
+    m = radio.Memoria()
+    radio.aviso_dano(m, "delante", "seguir", choque=True, ahora=0)
+    assert radio.dano_reparado(m) is None
+    radio.aviso_dano(m, "delante", "box", choque=False, ahora=10)
+    assert radio.dano_reparado(m)
+
+
+def test_tras_reparar_un_dano_menor_el_siguiente_se_vuelve_a_decir():
+    m = radio.Memoria()
+    radio.aviso_dano(m, "delante", "seguir", choque=True, ahora=0)
+    radio.dano_reparado(m)
+    assert radio.aviso_dano(m, "detrás", "seguir", choque=False, ahora=30)
