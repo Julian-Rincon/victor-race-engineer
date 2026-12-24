@@ -72,10 +72,15 @@ def spoken(eng):
 
 @pytest.fixture(autouse=True)
 def _radio_limpia():
-    """La radio recuerda lo ya dicho: cada test empieza sin memoria."""
+    """La radio recuerda lo ya dicho y las respuestas salen de la telemetría
+    global: cada test empieza sin memoria, sin coche y sin rivales (la prueba
+    de punta a punta bajo wine dejaba los suyos puestos)."""
     e = sys.modules.get("engineer")
     if e is not None:
         e._reset_radio()
         e._nivel_radio = "normal"
         e._pilot_talking.clear()
+        e._current = e.Telemetry()
+        e._drivers.clear()
+        e._lap_history.clear()
     yield
