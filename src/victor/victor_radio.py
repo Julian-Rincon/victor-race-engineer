@@ -880,8 +880,28 @@ def responder(kind: str, f: Foto, *, pide_grados: bool = False, lado: str = "") 
     if kind == "sector":
         return _r_sector(f)
     if kind in ("setup", "free"):
-        return Respuesta("Sin conexión con el cerebro ahora.", _r_estado(f).detalle)
+        return Respuesta(SIN_CONEXION, _r_estado(f).detalle)
     return _r_estado(f)
+
+
+SIN_CONEXION = "Sin conexión con el cerebro ahora."
+SIN_RESPUESTA_CORTA = "No tengo una respuesta corta fiable."
+
+
+def respuesta_llm(kind: str, reply: str, prompt: str, local: Respuesta) -> Respuesta:
+    """Qué se dice con lo que contestó el LLM. `local` es la versión sin LLM, que
+    en las preguntas abiertas y de setup es «sin conexión»: solo vale si de
+    verdad no contestó."""
+    if not palabras(reply):
+        return local
+    corta = recortar(reply, "resumen" if kind == "setup" else "respuesta")
+    if corta and kind != "setup" and cifras_inventadas(corta, prompt):
+        corta = None
+    if not corta:
+        return (Respuesta(SIN_RESPUESTA_CORTA, local.detalle)
+                if kind in ("setup", "free") else local)
+    larga = recortar(reply, "resumen")
+    return Respuesta(corta, larga if larga and larga != corta else local.detalle)
 
 
 def conclusiones(f: Foto) -> str:

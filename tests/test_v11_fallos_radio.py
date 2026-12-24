@@ -300,3 +300,45 @@ def test_tras_la_bandera_no_se_habla_de_combustible(carrera, monkeypatch):
     carrera.t.fuel_laps = 0.4
     carrera.eng._check_proactive_alerts()
     assert carrera.dicho() == []
+
+
+# ─── 6. «Sin conexión» solo si el LLM no contestó ────────────────────────────
+
+_SIN_CONEXION = "Sin conexión con el cerebro ahora."
+_LARGA = "Yo " + "creo que " * 20 + "deberías parar."
+_SETUP_20 = ("Baja un punto el alerón trasero y sube algo la presión delantera para que el coche "
+             "gire mejor en curvas lentas.")
+
+
+@pytest.fixture
+def pregunta(carrera, tmp_path, monkeypatch):
+    def run(texto, respuesta_llm):
+        wav = tmp_path / "rec.wav"
+        wav.write_bytes(b"")
+        monkeypatch.setattr(carrera.eng, "_transcribe", lambda p: f"Victor, {texto}")
+        monkeypatch.setattr(carrera.eng, "_groq", lambda p, **k: respuesta_llm)
+        monkeypatch.setattr(carrera.eng, "_get_setup_context", lambda *a: ("setup",))
+        carrera.spoken.clear()
+        carrera.eng._handle_voice(str(wav))
+        return carrera.dicho()
+    carrera.di = run
+    return carrera
+
+
+@pytest.mark.parametrize("texto", ["cuéntame algo", "¿qué alerón llevo?"])
+def test_sin_conexion_solo_con_respuesta_vacia(pregunta, texto):
+    assert pregunta.di(texto, "") == [_SIN_CONEXION]
+    assert pregunta.di(texto, "  ") == [_SIN_CONEXION]
+    larga = pregunta.di(texto, _LARGA)
+    assert larga != [_SIN_CONEXION] and "respuesta corta" in larga[0]
+
+
+def test_cifra_inventada_tampoco_es_falta_de_conexion(pregunta):
+    out = pregunta.di("cuéntame algo", "Entra en la vuelta 27.")
+    assert "27" not in out[0] and out != [_SIN_CONEXION] and "respuesta corta" in out[0]
+
+
+def test_setup_admite_hasta_veinticinco_palabras(pregunta):
+    assert 14 < radio.palabras(_SETUP_20) <= 25
+    assert pregunta.di("¿qué alerón llevo?", _SETUP_20) == [_SETUP_20]
+    assert pregunta.di("cuéntame algo", _SETUP_20) != [_SETUP_20]      # lo demás, catorce

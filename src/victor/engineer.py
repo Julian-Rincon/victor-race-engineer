@@ -2318,15 +2318,11 @@ def _handle_voice(wav_path: str):
             prompt += f"Pregunta del piloto: {text}"
             # LLM local (CPU) solo donde aporta: preguntas abiertas y setup.
             reply = _groq(prompt, max_tokens=80, allow_local=kind in ("free", "setup"))
-            corta = radio.recortar(reply, "respuesta")
-            if corta and kind != "setup" and radio.cifras_inventadas(corta, prompt):
-                print(f"[Piloto] cifra que no está en los datos, descartado: '{corta}'")
-                corta = None
-            if corta:
-                respuesta = corta
-                larga = radio.recortar(reply, "resumen")
-                if larga and larga != corta:
-                    _ultimo_detalle = larga
+            final = radio.respuesta_llm(kind, reply, prompt, local)
+            if radio.palabras(reply) and final.texto in (local.texto, radio.SIN_RESPUESTA_CORTA):
+                print(f"[Piloto] respuesta del LLM sin usar (larga o con cifras que no están "
+                      f"en los datos): '{reply}'")
+            respuesta, _ultimo_detalle = final.texto, final.detalle
 
         # Para poder diagnosticar reportes de "Victor se demora" sin adivinar:
         # tiempo total desde que terminó de grabar hasta que hay respuesta lista.
