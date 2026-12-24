@@ -226,3 +226,77 @@ def test_tras_reparar_un_dano_menor_el_siguiente_se_vuelve_a_decir():
     radio.aviso_dano(m, "delante", "seguir", choque=True, ahora=0)
     radio.dano_reparado(m)
     assert radio.aviso_dano(m, "detrás", "seguir", choque=False, ahora=30)
+
+
+# ─── 2. Final de carrera por tiempo: se sabe lo que falta ────────────────────
+
+@pytest.mark.parametrize("time_left, avance, faltan", [
+    (60_000, 0.5, 0.5),
+    (30_000, 0.9, 1.1),          # la bandera cae en la vuelta siguiente
+    (0, 0.25, 0.75),
+    (-700, 0.25, 0.75),
+    (-90_000, 0.0, 1),
+])
+def test_vueltas_restantes_al_final_de_una_carrera_por_tiempo(time_left, avance, faltan):
+    assert radio.vueltas_restantes(2, time_left, 150_000, avance) == pytest.approx(faltan)
+
+
+def test_vueltas_restantes_distingue_por_vueltas_de_reloj_agotado():
+    assert radio.vueltas_restantes(2, -1, 150_000) is None
+    assert radio.vueltas_restantes(2, -1, 150_000, por_tiempo=True) == 1
+    assert radio.vueltas_restantes(2, 0, 150_000, por_tiempo=False) is None
+
+
+def _lento(**kw):
+    base = dict(t="slow", session=2, time_left=600_000, track="spa", track_layout="", car="gt3")
+    base.update(kw)
+    return base
+
+
+@pytest.fixture
+def carrera(eng, spoken, monkeypatch):
+    """Carrera en recta, sin red ni disco."""
+    eng._alert_times.clear()
+    eng._deferred_msgs.clear()
+    monkeypatch.setattr(eng, "_connected", True)
+    monkeypatch.setattr(eng, "_muted", False)
+    monkeypatch.setattr(eng, "_gap_mode", False)
+    monkeypatch.setattr(eng, "_prev_position", -1)
+    monkeypatch.setattr(eng, "_prev_best_lap_ms", 0.0)
+    monkeypatch.setattr(eng, "_prev_dmg_max", 0.0)
+    monkeypatch.setattr(eng, "_race_finished", False)
+    monkeypatch.setattr(eng, "_reloj_visto", False, raising=False)
+    monkeypatch.setattr(eng, "_last_session", -1)
+    monkeypatch.setattr(eng, "_in_corner", lambda: False)
+    monkeypatch.setattr(eng._corner_map, "clear_ahead_m", lambda *a: float("inf"))
+    monkeypatch.setattr(eng, "_parse_tyre_range", lambda car: (75.0, 95.0))
+    monkeypatch.setattr(eng.victor_memory, "record_session_patterns", lambda *a, **k: None)
+    monkeypatch.setattr(eng.victor_memory, "record_debrief", lambda *a, **k: None)
+    t = eng.Telemetry(speed=180, spline=0.5, track_len=7000, position=4, cars=11, lap=8,
+                      session=2, track="spa", car="gt3", fuel=2.0, fuel_laps=1.2,
+                      best_lap_ms=150_000, last_lap_ms=151_000)
+    t.tyre_fl = t.tyre_fr = t.tyre_rl = t.tyre_rr = 85.0
+    monkeypatch.setattr(eng, "_current", t)
+
+    class P:
+        pass
+    p = P()
+    p.eng, p.t, p.spoken = eng, t, spoken
+    p.dicho = lambda: [x for _, x in spoken]
+    yield p
+    eng._deferred_msgs.clear()
+
+
+@pytest.mark.parametrize("time_left", [40_000, 0, -1, -2_500])
+def test_sin_falso_box_box_en_la_ultima_vuelta_por_tiempo(carrera, time_left):
+    carrera.eng._ingerir_lento(_lento(time_left=600_000))      # el reloj corrió
+    carrera.eng._ingerir_lento(_lento(time_left=time_left))
+    carrera.eng._check_proactive_alerts()
+    assert not set(carrera.dicho()) & set(radio.FRASES["combustible_critico"]), carrera.dicho()
+
+
+def test_tras_la_bandera_no_se_habla_de_combustible(carrera, monkeypatch):
+    monkeypatch.setattr(carrera.eng, "_race_finished", True)
+    carrera.t.fuel_laps = 0.4
+    carrera.eng._check_proactive_alerts()
+    assert carrera.dicho() == []

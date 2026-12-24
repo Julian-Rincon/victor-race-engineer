@@ -338,14 +338,20 @@ def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str
 # ─── Combustible ─────────────────────────────────────────────────────────────
 
 def vueltas_restantes(sesion: int, time_left_ms: float, ref_vuelta_ms: float,
-                      avance: float = 0.0) -> Optional[float]:
-    """Vueltas que faltan en una carrera por tiempo. None si no se puede saber
-    (carrera por vueltas: AC no manda el total y no se inventa)."""
-    if sesion != 2 or ref_vuelta_ms < 30_000 or not 60_000 < time_left_ms < 100_000_000:
+                      avance: float = 0.0,
+                      por_tiempo: Optional[bool] = None) -> Optional[float]:
+    """Vueltas que faltan hasta meta en una carrera por tiempo; con el reloj a
+    cero o en negativo, lo que quede de esta. None si no se puede saber (carrera
+    por vueltas: AC no manda el total y no se inventa). `por_tiempo` dice si se
+    ha visto correr el reloj; sin saberlo, el -1 del lector significa «por
+    vueltas»."""
+    if sesion != 2 or ref_vuelta_ms < 30_000 or not time_left_ms < 100_000_000:
+        return None
+    if time_left_ms <= 0 and (por_tiempo is False or (por_tiempo is None and time_left_ms == -1)):
         return None
     # `avance`: fracción ya recorrida de esta vuelta (spline). La bandera cae al
     # cruzar meta después de agotarse el reloj.
-    total = int(avance + time_left_ms / ref_vuelta_ms) + 1
+    total = int(avance + max(0.0, time_left_ms) / ref_vuelta_ms) + 1
     return total - avance if avance else total
 
 

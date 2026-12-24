@@ -927,6 +927,7 @@ _voice_lock       = threading.Lock()   # one LLM call at a time — prevents res
 _race_started     = False      # True after lap 1 starts
 _pre_race_done    = False      # True after pre-race briefing has been given
 _race_finished    = False      # True after debrief has fired
+_reloj_visto      = False      # en esta carrera el reloj ha corrido (es por tiempo)
 _last_session     = -1         # previous session type; used to detect session changes
 _car_db: dict[str, dict] = {} # built at startup from AC's ui_car.json files
 
@@ -1058,8 +1059,10 @@ def _ref_lap_ms(t: Telemetry) -> float:
 
 
 def _faltan_vueltas(t: Telemetry) -> Optional[int]:
+    # Por debajo de -1 solo puede ser un reloj agotado (-1 es «sin límite»).
     return radio.vueltas_restantes(t.session, t.time_left, _ref_lap_ms(t),
-                                   t.spline if 0.0 < t.spline < 1.0 else 0.0)
+                                   t.spline if 0.0 < t.spline < 1.0 else 0.0,
+                                   por_tiempo=_reloj_visto or t.time_left < -1)
 
 
 def _rival_en(t: Telemetry, pos: int, delante: bool, al_cruzar: bool) -> Optional["radio.Rival"]:
@@ -1606,6 +1609,88 @@ def _reset_zone_state():
         _last_zone_deltas = []
 
 
+def _ingerir_lento(p: dict) -> None:
+    """Paquete lento (~1 Hz): pista, coche, sesión, reloj y nombres."""
+    global _race_started, _pre_race_done, _race_finished, _last_session, _reloj_visto, \
+           _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
+           _session_off_track_count, _session_lockup_count, _session_crash_count
+    with _lock:
+        # Capturados ANTES de sobreescribir con el nuevo track/car
+        # de abajo — si no, para cuando se detecta el cambio de
+        # sesión más adelante, _current.track/car ya son los de
+        # la sesión NUEVA y record_session_patterns guardaría los
+        # patrones de la sesión que termina bajo la llave (pista,
+        # coche) equivocada.
+        ending_track = _current.track
+        ending_car   = _current.car
+        ending_laps  = _current.lap
+        new_session = p.get("session", _current.session)
+        _current.session   = new_session
+        _current.time_left = p.get("time_left", _current.time_left)
+        if p.get("track"):
+            _current.track        = p["track"]
+            _current.track_layout = p.get("track_layout", "")
+            _current.car          = p.get("car", _current.car)
+
+    raw_drivers = p.get("all_drivers", {})
+    if raw_drivers:
+        with _drivers_lock:
+            _drivers.clear()
+            for pos_str, info in raw_drivers.items():
+                race_pos = info.get("pos", -1)
+                name = (info.get("name") or "").strip()
+                if name and race_pos >= 0:
+                    first = name.split()[0].title() if name else ""
+                    _drivers[race_pos] = {
+                        "name": name, "first_name": first,
+                        "car": info.get("car", ""),
+                    }
+
+    if new_session != _last_session and new_session >= 0:
+        # Guarda los patrones de manejo de la sesión que TERMINA
+        # (pista/coche/vueltas capturados arriba, antes de que se
+        # sobreescribieran) — a diferencia de record_debrief (solo
+        # al final de una carrera), esto corre en CUALQUIER cambio
+        # de sesión, así que práctica/hotlap también aportan.
+        if ending_track and ending_car:
+            victor_memory.record_session_patterns(
+                ending_track, ending_car, laps=ending_laps,
+                off_track_count=_session_off_track_count,
+                brake_lockup_count=_session_lockup_count,
+                crash_count=_session_crash_count,
+            )
+        _session_off_track_count = 0
+        _session_lockup_count    = 0
+        _session_crash_count     = 0
+        # Any session change: reset state
+        _pre_race_done    = False
+        _race_started     = False
+        _race_finished    = False
+        _reloj_visto      = False
+        _lap_history.clear()
+        _reset_zone_state()
+        _reset_radio()
+        with _deferred_lock:      # nada de la sesión anterior
+            _deferred_msgs.clear()
+        with _alert_times_lock:
+            _alert_times.clear()
+        # Sin esto, un flag de excursión/daño/posición de la
+        # sesión ANTERIOR sobrevivía al cambio — ej. terminar
+        # una sesión fuera de pista dejaba _was_off_track=True,
+        # y si la sesión nueva arrancaba también fuera de pista
+        # (reinicio en el mismo lugar), esa excursión real
+        # quedaba sin avisar por creer que ya se había avisado.
+        _was_off_track  = False
+        _on_track_since = 0.0
+        _prev_dmg_max   = 0.0
+        _prev_dmg_parts = (0.0, 0.0, 0.0, 0.0, 0.0)
+        _prev_position  = -1
+        print(f"[Telem] Nueva sesión: {_session_name(new_session)} — estado reiniciado.")
+    _last_session = new_session
+    if new_session == 2 and 0 < _current.time_left < 100_000_000:
+        _reloj_visto = True
+
+
 def _file_worker():
     global _connected, _current, _race_started, _pre_race_done, _last_session, \
            _zone_current, _zone_entry_t, _was_off_track, _on_track_since, _prev_dmg_max, _prev_dmg_parts, _prev_position, \
@@ -1660,78 +1745,7 @@ def _file_worker():
                     last_slow_mtime = mtime
                     p = _read_json_file(slow_path)
                     if p and p.get("t") == "slow":
-                        with _lock:
-                            # Capturados ANTES de sobreescribir con el nuevo track/car
-                            # de abajo — si no, para cuando se detecta el cambio de
-                            # sesión más adelante, _current.track/car ya son los de
-                            # la sesión NUEVA y record_session_patterns guardaría los
-                            # patrones de la sesión que termina bajo la llave (pista,
-                            # coche) equivocada.
-                            ending_track = _current.track
-                            ending_car   = _current.car
-                            ending_laps  = _current.lap
-                            new_session = p.get("session", _current.session)
-                            _current.session   = new_session
-                            _current.time_left = p.get("time_left", _current.time_left)
-                            if p.get("track"):
-                                _current.track        = p["track"]
-                                _current.track_layout = p.get("track_layout", "")
-                                _current.car          = p.get("car", _current.car)
-
-                        raw_drivers = p.get("all_drivers", {})
-                        if raw_drivers:
-                            with _drivers_lock:
-                                _drivers.clear()
-                                for pos_str, info in raw_drivers.items():
-                                    race_pos = info.get("pos", -1)
-                                    name = (info.get("name") or "").strip()
-                                    if name and race_pos >= 0:
-                                        first = name.split()[0].title() if name else ""
-                                        _drivers[race_pos] = {
-                                            "name": name, "first_name": first,
-                                            "car": info.get("car", ""),
-                                        }
-
-                        if new_session != _last_session and new_session >= 0:
-                            # Guarda los patrones de manejo de la sesión que TERMINA
-                            # (pista/coche/vueltas capturados arriba, antes de que se
-                            # sobreescribieran) — a diferencia de record_debrief (solo
-                            # al final de una carrera), esto corre en CUALQUIER cambio
-                            # de sesión, así que práctica/hotlap también aportan.
-                            if ending_track and ending_car:
-                                victor_memory.record_session_patterns(
-                                    ending_track, ending_car, laps=ending_laps,
-                                    off_track_count=_session_off_track_count,
-                                    brake_lockup_count=_session_lockup_count,
-                                    crash_count=_session_crash_count,
-                                )
-                            _session_off_track_count = 0
-                            _session_lockup_count    = 0
-                            _session_crash_count     = 0
-                            # Any session change: reset state
-                            _pre_race_done    = False
-                            _race_started     = False
-                            _race_finished    = False
-                            _lap_history.clear()
-                            _reset_zone_state()
-                            _reset_radio()
-                            with _deferred_lock:      # nada de la sesión anterior
-                                _deferred_msgs.clear()
-                            with _alert_times_lock:
-                                _alert_times.clear()
-                            # Sin esto, un flag de excursión/daño/posición de la
-                            # sesión ANTERIOR sobrevivía al cambio — ej. terminar
-                            # una sesión fuera de pista dejaba _was_off_track=True,
-                            # y si la sesión nueva arrancaba también fuera de pista
-                            # (reinicio en el mismo lugar), esa excursión real
-                            # quedaba sin avisar por creer que ya se había avisado.
-                            _was_off_track  = False
-                            _on_track_since = 0.0
-                            _prev_dmg_max   = 0.0
-                            _prev_dmg_parts = (0.0, 0.0, 0.0, 0.0, 0.0)
-                            _prev_position  = -1
-                            print(f"[Telem] Nueva sesión: {_session_name(new_session)} — estado reiniciado.")
-                        _last_session = new_session
+                        _ingerir_lento(p)
             except Exception:
                 pass
 
@@ -2018,7 +2032,8 @@ def _check_proactive_alerts():
 
     # Seguridad primero; todo sale de la telemetría, sin LLM.
     _check_damage_alert(t)
-    _avisar(radio.aviso_combustible(_memoria, t.fuel_laps, _faltan_vueltas(t), ahora, pasa))
+    if not _race_finished:          # tras la bandera ya no hay nada que ahorrar
+        _avisar(radio.aviso_combustible(_memoria, t.fuel_laps, _faltan_vueltas(t), ahora, pasa))
     temps = (t.tyre_fl, t.tyre_fr, t.tyre_rl, t.tyre_rr)
     _avisar(radio.aviso_gomas(_memoria, temps, *_parse_tyre_range(t.car), ahora, pasa))
     _avisar(radio.aviso_desgaste(
