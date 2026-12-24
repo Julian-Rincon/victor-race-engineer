@@ -44,7 +44,7 @@ DESGASTE_AVISO = 25.0       # % de goma restante
 
 # Segundos hasta poder repetir un aviso que no empeoró
 _REARME = {"fuel": 600, "fuel_critico": 150, "fuel_plan": 900, "gomas": 300,
-           "gomas_limite": 120, "frias": 900, "desgaste": 600, "dano": 600, "bloqueo": 90}
+           "gomas_limite": 300, "frias": 900, "desgaste": 600, "dano": 600, "bloqueo": 90}
 _REARME_VUELTA = {"sector": 450, "ritmo": 450, "rival": 150}   # récord, posición y tiempo no
 
 
@@ -232,7 +232,7 @@ def permitido(importancia: int, sit: str, nivel: str) -> bool:
 # ─── Frases y memoria ────────────────────────────────────────────────────────
 
 FRASES: dict[str, tuple[str, ...]] = {
-    "combustible_critico": ("Box, box. Combustible.", "Entra ahora. Sin combustible.",
+    "combustible_critico": ("Box, box. Combustible.", "Entra ahora. Casi sin combustible.",
                             "A boxes ya. Combustible."),
     "combustible_bajo": ("Combustible para {n}. Piensa en la parada.",
                          "Quedan {n} de combustible. Planea boxes."),
@@ -313,12 +313,16 @@ def _normalizado(m: Memoria, pasa: Callable[[int], bool], clave: str, frase: str
 
 # ─── Combustible ─────────────────────────────────────────────────────────────
 
-def vueltas_restantes(sesion: int, time_left_ms: float, ref_vuelta_ms: float) -> Optional[int]:
+def vueltas_restantes(sesion: int, time_left_ms: float, ref_vuelta_ms: float,
+                      avance: float = 0.0) -> Optional[float]:
     """Vueltas que faltan en una carrera por tiempo. None si no se puede saber
     (carrera por vueltas: AC no manda el total y no se inventa)."""
     if sesion != 2 or ref_vuelta_ms < 30_000 or not 60_000 < time_left_ms < 100_000_000:
         return None
-    return int(time_left_ms // ref_vuelta_ms) + 1
+    # `avance`: fracción ya recorrida de esta vuelta (spline). La bandera cae al
+    # cruzar meta después de agotarse el reloj.
+    total = int(avance + time_left_ms / ref_vuelta_ms) + 1
+    return total - avance if avance else total
 
 
 def estado_combustible(tengo: float, faltan: Optional[int]) -> str:
@@ -509,7 +513,7 @@ def fin_de_vuelta(*, sesion: int, vuelta: int, tiempo_ms: float, mejor_previo_ms
     t = tiempo(tiempo_ms)
     record = mejor_previo_ms > 0 and tiempo_ms < mejor_previo_ms
     if record:
-        out.append(Aviso(NORMAL, _may(_RECORD[vuelta % len(_RECORD)].format(t=t)), "record"))
+        out.append(Aviso(NORMAL, _RECORD[vuelta % len(_RECORD)].format(t=_may(t)), "record"))
     cronometrada = sesion in (1, 3, 4)
     if cronometrada and not record:
         dif = (tiempo_ms - mejor_ms) / 1000.0 if mejor_ms > 0 else 0.0
@@ -524,7 +528,8 @@ def fin_de_vuelta(*, sesion: int, vuelta: int, tiempo_ms: float, mejor_previo_ms
                   and r.gap <= _RIVAL_RELEVANTE_S]
         # Primero la amenaza (el de atrás cerrando), luego la oportunidad.
         utiles.sort(key=lambda r: (r.cambio >= 0, r.delante, r.gap))
-        out += [Aviso(NORMAL, _may(_frase_rival(r)),
+        # Al de atrás no lo ve: si se acerca, eso no se calla ni en pelea.
+        out += [Aviso(IMPORTANTE if not r.delante and r.cambio < 0 else NORMAL, _may(_frase_rival(r)),
                       f"rival-{'delante' if r.delante else 'atras'}-{r.nombre}",
                       2 if r.gap < _RIVAL_ENCIMA_S else 1) for r in utiles]
 

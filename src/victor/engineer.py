@@ -1003,6 +1003,8 @@ El piloto va conduciendo: cada palabra le cuesta atención.
 CÓMO HABLAS
 - Primero la orden o la respuesta; el motivo después, solo si cabe. Una idea.
 - Máximo catorce palabras. Sin listas y sin recitar telemetría.
+- UNA sola instrucción, en frase normal: nunca varias órdenes separadas por comas.
+- Español de España y de boxes: «boxes», no «pit».
 - Contesta exactamente lo que pregunta. Más detalle solo si lo pide.
 - Si no cambia lo que él haría, no lo digas. Ni consejos genéricos ni ánimos de relleno.
 - NUNCA INVENTES DATOS ni hagas cuentas: usa las conclusiones del contexto tal como vienen.
@@ -1014,6 +1016,7 @@ CÓMO HABLAS
 EJEMPLOS
 ¿Llego? Sí, alcanza. Te sobran dos vueltas.
 ¿Entro ya? No. Aguanta fuera.
+¿Qué hago? Box en esta vuelta: no llegas.
 ¿Cómo voy? Cuarto. El de delante a ocho décimas.
 """
 
@@ -1087,7 +1090,8 @@ def _ref_lap_ms(t: Telemetry) -> float:
 
 
 def _faltan_vueltas(t: Telemetry) -> Optional[int]:
-    return radio.vueltas_restantes(t.session, t.time_left, _ref_lap_ms(t))
+    return radio.vueltas_restantes(t.session, t.time_left, _ref_lap_ms(t),
+                                   t.spline if 0.0 < t.spline < 1.0 else 0.0)
 
 
 def _rival_en(t: Telemetry, pos: int, delante: bool, al_cruzar: bool) -> Optional["radio.Rival"]:

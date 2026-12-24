@@ -181,6 +181,18 @@ def test_cada_aviso_tiene_dos_o_tres_variantes():
 
 # ─── Combustible: la conclusión ──────────────────────────────────────────────
 
+def test_vueltas_restantes_a_media_vuelta_cuenta_solo_lo_que_queda():
+    # a 66 % de la vuelta y con 6,88 vueltas de reloj: el resto de esta y 7 más
+    faltan = radio.vueltas_restantes(2, 1_059_000, 153_935, avance=0.66)
+    assert faltan == pytest.approx(7.34, abs=0.01)
+    # recién cruzada meta no cambia
+    assert radio.vueltas_restantes(2, 1_059_000, 153_935, avance=0.0) == 7
+
+
+def test_critico_de_combustible_no_dice_que_ya_no_queda():
+    assert all("Sin combustible" not in f for f in radio.FRASES["combustible_critico"])
+
+
 def test_vueltas_restantes_solo_con_carrera_por_tiempo():
     assert radio.vueltas_restantes(2, 600_000, 150_000) == 5     # 10 min, 2:30
     assert radio.vueltas_restantes(2, -1, 150_000) is None       # por vueltas
@@ -335,7 +347,7 @@ def test_vuelta_normal_en_silencio():
 
 def test_record():
     a = _vuelta(tiempo_ms=101_000, mejor_previo_ms=102_000, mejor_ms=101_000)[0]
-    assert "cuarenta y uno cero" in a.texto
+    assert "Cuarenta y uno cero" in a.texto
 
 
 def test_cambio_de_posicion():
@@ -346,6 +358,22 @@ def test_cambio_de_posicion():
 def test_rival_que_se_acerca():
     a = _vuelta(rivales=[radio.Rival("Perez", 0.8, -0.5, delante=False)])[0]
     assert "Perez" in a.texto and "ocho décimas" in a.texto
+
+
+def test_amenaza_por_detras_se_dice_aun_con_el_rival_encima():
+    a = _vuelta(rivales=[radio.Rival("Perez", 0.8, -0.5, delante=False)])[0]
+    assert radio.permitido(a.importancia, radio.MINIMO, "normal")
+
+
+def test_record_con_nombre_empieza_el_tiempo_en_mayuscula():
+    a = _vuelta(vuelta=1, tiempo_ms=101_000, mejor_previo_ms=102_000, mejor_ms=101_000)[0]
+    assert a.texto == "¡Récord, Julián! Cuarenta y uno cero."
+
+
+def test_gomas_al_limite_no_se_repiten_antes_de_dos_vueltas():
+    m, temps = radio.Memoria(), (85, 85, 110, 110)
+    assert radio.aviso_gomas(m, temps, 75, 95, 0.0) is not None
+    assert radio.aviso_gomas(m, temps, 75, 95, 250.0) is None
 
 
 def test_rival_estable_no_se_dice():
@@ -623,7 +651,7 @@ def test_vuelta_normal_no_habla_ni_llama_al_llm(pista):
 def test_record_sin_llm(pista):
     pista.eng._announce_lap(1, 153_935, 2.7, 4)
     pista.eng._announce_lap(2, 152_600, 2.7, 4)
-    assert len(pista.dicho()) == 1 and "treinta y dos seis" in pista.dicho()[0]
+    assert len(pista.dicho()) == 1 and "Treinta y dos seis" in pista.dicho()[0]
     assert pista.llm == []
 
 
