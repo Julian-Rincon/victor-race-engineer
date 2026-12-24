@@ -840,6 +840,44 @@ def _is_live(t: Telemetry) -> bool:
     return t.status == 2
 
 
+class _Consumo:
+    """Combustible gastado en la vuelta en curso, sumando lo que baja el tanque
+    de un paquete al siguiente. Así repostar a mitad de vuelta no lo falsea.
+
+    Una vuelta que no se vio desde el principio devuelve 0: `_calc_fuel_laps`
+    la descarta, y no se promete más autonomía de la que hay."""
+    INICIO_MS = 5000      # hasta aquí la vuelta cuenta como vista entera
+    SALTO_L   = 1.0       # una bajada mayor entre paquetes no es consumo
+
+    def __init__(self) -> None:
+        self.reiniciar()
+
+    def reiniciar(self) -> None:
+        self._vuelta   = -1
+        self._previo   = 0.0
+        self._gastado  = 0.0
+        self._completa = False
+
+    def actualizar(self, t: Telemetry) -> float:
+        """Litros de la vuelta que se acaba de cerrar; 0 si no se cerró ninguna."""
+        if self._vuelta >= 0:
+            baja = self._previo - t.fuel
+            if 0 < baja <= self.SALTO_L:
+                self._gastado += baja
+        self._previo = t.fuel
+        if t.lap == self._vuelta:
+            return 0.0
+        cerrada = self._vuelta >= 0 and t.lap == self._vuelta + 1
+        usado = self._gastado if cerrada and self._completa else 0.0
+        self._vuelta   = t.lap
+        self._gastado  = 0.0
+        self._completa = cerrada or t.lap_time_ms < self.INICIO_MS
+        return usado
+
+
+_consumo = _Consumo()
+
+
 def _calc_fuel_laps(fuel: float) -> float:
     """Vueltas de combustible restantes según el consumo real de las últimas
     vueltas. La fuente SHM no trae fuel_laps; las vueltas de pits (consumo ~0)
@@ -1768,6 +1806,7 @@ def _tanda_nueva(motivo: str, pista: str, coche: str, vueltas: int,
     _prev_best_lap_ms = 0.0
     _final            = _Final()
     _lap_history.clear()
+    _consumo.reiniciar()
     _reset_zone_state()
     _reset_sector_state(conservar_mejores=conservar_sectores)
     _reset_radio()
@@ -1939,7 +1978,6 @@ def _file_worker():
 
                         with _lock:
                             prev_lap  = _current.lap
-                            prev_fuel = _current.fuel
 
                             _current = Telemetry(
                                 speed=p.get("speed", 0.0),   rpm=p.get("rpm", 0.0),
@@ -1986,7 +2024,7 @@ def _file_worker():
                             # Dentro del mismo lock: quien vea la vuelta nueva
                             # ya la encuentra en el historial.
                             completada = _is_live(cur) and _registrar_vuelta(
-                                prev_lap, cur, max(0.0, prev_fuel - cur.fuel))
+                                prev_lap, cur, _consumo.actualizar(cur))
                         _vigilar_reinicio(cur)
                         _vigilar_final(cur, now_t)
                         _corner.update(cur.wx, cur.wz, cur.speed, cur.brake)

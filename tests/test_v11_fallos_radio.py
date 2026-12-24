@@ -981,3 +981,46 @@ def test_el_hilo_de_telemetria_sigue_al_lider_al_agotarse_el_reloj(carrera, monk
     with pytest.raises(Fin):
         eng._file_worker()
     assert eng._final.lider_al_cero == 12
+
+
+def _gastar(eng, consumo, vuelta, desde, litros, pasos=200, inicio_ms=0.0):
+    """Una vuelta paquete a paquete; devuelve el tanque y lo que dijo cada paquete."""
+    dichos = []
+    for i in range(pasos):
+        dichos.append(consumo.actualizar(eng.Telemetry(
+            lap=vuelta, fuel=round(desde - litros * i / pasos, 2),
+            lap_time_ms=inicio_ms + i * 500)))
+    return round(desde - litros, 2), dichos
+
+
+def test_el_consumo_es_el_de_la_vuelta_entera_y_no_el_de_un_paquete(eng):
+    c = eng._Consumo()
+    tanque, d0 = _gastar(eng, c, 0, 60.0, 2.8)
+    tanque, d1 = _gastar(eng, c, 1, tanque, 2.6)
+    _, d2 = _gastar(eng, c, 2, tanque, 2.6)
+    assert not any(d0)
+    assert d1[0] == pytest.approx(2.8, abs=0.03) and not any(d1[1:])
+    assert d2[0] == pytest.approx(2.6, abs=0.03)
+
+
+def test_repostar_a_mitad_de_vuelta_no_falsea_el_consumo(eng):
+    c = eng._Consumo()
+    tanque, _ = _gastar(eng, c, 0, 20.0, 1.4)
+    tanque, _ = _gastar(eng, c, 0, tanque + 40, 1.4, inicio_ms=100_000)
+    assert c.actualizar(eng.Telemetry(lap=1, fuel=tanque)) == pytest.approx(2.8, abs=0.03)
+
+
+def test_vuelta_vista_a_medias_no_cuenta_para_el_consumo(eng):
+    c = eng._Consumo()
+    tanque, _ = _gastar(eng, c, 4, 30.0, 0.9, inicio_ms=90_000)
+    tanque, d = _gastar(eng, c, 5, tanque, 2.7)
+    assert d[0] == 0.0
+    assert c.actualizar(eng.Telemetry(lap=6, fuel=tanque)) == pytest.approx(2.7, abs=0.03)
+
+
+def test_volver_a_empezar_no_cuenta_como_consumo(eng):
+    c = eng._Consumo()
+    _gastar(eng, c, 3, 50.0, 2.0)
+    assert c.actualizar(eng.Telemetry(lap=0, fuel=30.0)) == 0.0
+    tanque, _ = _gastar(eng, c, 0, 30.0, 2.5)
+    assert c.actualizar(eng.Telemetry(lap=1, fuel=tanque)) == pytest.approx(2.5, abs=0.03)
