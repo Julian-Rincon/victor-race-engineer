@@ -30,6 +30,12 @@ python3 bench/llm/rescore.py bench/llm/results/2026-11-16          # re-puntúa 
 
 # 3. Suite de pruebas
 python3 -m pytest -q
+
+# 4. Radio antes/después: la misma carrera simulada contra otra versión (--ref).
+#    Escribe bench/results/radio-<AAAA-MM-DD>/informe.md. Los segundos hablados
+#    salen de sintetizar con Piper en CPU; no reproduce audio ni abre el juego.
+python3 bench/radio_compare.py                # solo respuestas LLM ya guardadas
+python3 bench/radio_compare.py --llm          # llama a la nube por lo que falte (máx. 15)
 ```
 
 No corras el benchmark de LLM con otra carga pesada de CPU encima: mide
