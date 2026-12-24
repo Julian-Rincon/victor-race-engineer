@@ -972,6 +972,8 @@ _gap_snaps_lock   = threading.Lock()
 # disparó, y llegaba desconectado de contexto (reportado en vivo: "nunca
 # escuché que dijera eso").
 _DEFERRED_STALE_S = 25.0
+# Lo que preguntó el piloto no vence; pasado esto, le basta con no estar en curva.
+_PEDIDA_ESPERA_S = 15.0
 _deferred_msgs:   list[tuple[int, str, float, float]] = []   # (priority, text, queued_at, ttl)
 _deferred_lock    = threading.Lock()
 
@@ -1297,7 +1299,8 @@ def _split_sentences(text: str) -> list[str]:
 def _atender(pri: int, text: str) -> None:
     """Un mensaje de la cola: se dice, espera a la recta o se descarta."""
     global _tts_finished_at, _last_message
-    if _muted and pri >= 2:   # muted: only spotter(0) and critical(1) pass
+    # «Cállate»: pasan spotter (0), críticas (1) y lo que él pregunte.
+    if _muted and pri >= 2 and not getattr(text, "pedida", False):
         _descartar(text, "en silencio")
         return
     if pri >= 1 and (not _can_talk(text) or (pri >= 2 and _pilot_talking.is_set())):
@@ -1312,7 +1315,9 @@ def _atender(pri: int, text: str) -> None:
         for i, sentence in enumerate(sentences):
             if i > 0 and not _can_talk(sentence):
                 # Mensaje largo (briefing, debrief): el resto sigue en la recta.
-                _defer(pri, " ".join(sentences[i:]))
+                _defer(pri, _Frase(" ".join(sentences[i:]), (),
+                                   getattr(text, "pedida", False),
+                                   getattr(text, "desde", None)))
                 break
             print(f"\n[Victor P{pri}] {sentence}")
             if not _speak_piper(sentence):
@@ -1372,6 +1377,8 @@ def _can_talk(text: str) -> bool:
     delante para terminarla antes de la próxima curva."""
     if _in_corner():
         return False
+    if getattr(text, "pedida", False) and time.time() - text.desde > _PEDIDA_ESPERA_S:
+        return True                       # ya esperó: suena aunque la recta no dé
     with _lock:
         spline, speed, tlen = _current.spline, _current.speed, _current.track_len
     if speed < victor_corner.MIN_SPEED:
@@ -1382,17 +1389,25 @@ def _can_talk(text: str) -> bool:
 
 
 class _Frase(str):
-    """Texto en cola que sabe qué deshacer si al final no llega a sonar."""
+    """Texto en cola que sabe qué deshacer si al final no llega a sonar y si
+    lo pidió el piloto (entonces suena siempre)."""
     deshacer: tuple = ()
+    pedida: bool = False
+    desde: float = 0.0
 
-    def __new__(cls, texto: str, deshacer: tuple = ()):
+    def __new__(cls, texto: str, deshacer: tuple = (), pedida: bool = False,
+                desde: Optional[float] = None):
         frase = super().__new__(cls, texto)
         frase.deshacer = tuple(deshacer)
+        frase.pedida = pedida
+        frase.desde = time.time() if desde is None else desde
         return frase
 
 
 def _fundir(a: str, b: str) -> "_Frase":
-    return _Frase(a, getattr(a, "deshacer", ()) + getattr(b, "deshacer", ()))
+    return _Frase(a, getattr(a, "deshacer", ()) + getattr(b, "deshacer", ()),
+                  getattr(a, "pedida", False) or getattr(b, "pedida", False),
+                  getattr(a, "desde", None))
 
 
 def _descartar(texto: str, motivo: str) -> None:
@@ -1406,12 +1421,16 @@ def _descartar(texto: str, motivo: str) -> None:
 
 def _defer(priority: int, text: str, ttl: Optional[float] = None) -> None:
     """Guarda el mensaje para la próxima recta. Sin duplicados: el mismo
-    texto ya en espera no se encola otra vez (en Spa se repetía 7 veces)."""
+    texto ya en espera no se encola otra vez (en Spa se repetía 7 veces).
+    Lo que pidió el piloto no vence."""
+    if getattr(text, "pedida", False):
+        ttl = math.inf
     with _deferred_lock:
         for i, m in enumerate(_deferred_msgs):
             if m[1] == text:
                 # Ya está en espera: lo que anotó este viaja con el que esperaba.
-                _deferred_msgs[i] = (m[0], _fundir(m[1], text), m[2], m[3])
+                frase = _fundir(m[1], text)
+                _deferred_msgs[i] = (m[0], frase, m[2], math.inf if frase.pedida else m[3])
                 return
         _deferred_msgs.append((priority, text, time.time(),
                                _DEFERRED_STALE_S if ttl is None else ttl))
@@ -1454,13 +1473,13 @@ def _parse_tyre_range(car_id: str) -> tuple[float, float]:
 
 
 def _say(text: str, priority: int = 2, ttl: Optional[float] = None,
-         al_descartar: Optional[Callable[[], None]] = None):
+         al_descartar: Optional[Callable[[], None]] = None, pedida: bool = False):
     """Priority 0=spotter, 1=critical, 2=normal.
     Regla del piloto: en curva SOLO habla el spotter (0); todo lo demás,
     incluidas las críticas, espera a la recta (se dice al salir)."""
     if not text or not text.strip():
         return
-    text = _Frase(text.strip(), (al_descartar,) if al_descartar else ())
+    text = _Frase(text.strip(), (al_descartar,) if al_descartar else (), pedida)
     if priority >= 1 and (not _can_talk(text) or (priority >= 2 and _pilot_talking.is_set())):
         _defer(priority, text, ttl)
         return
@@ -2332,18 +2351,18 @@ def _handle_voice(wav_path: str):
         # silenciaba a Victor en vez de desactivar el gap mode.
         if hit(_NO_GAP_KW):
             _gap_mode = False
-            _say("Gap mode desactivado.")
+            _say("Gap mode desactivado.", pedida=True)
             return
 
         if hit(_GAP_MODE_KW):
             _gap_mode = True
-            _say("Gap mode activo.")
+            _say("Gap mode activo.", pedida=True)
             return
 
         # Nivel de charla y "más detalle": solo si la frase entera es la orden.
         orden = radio.comando(text)
         if orden == "detalle":
-            _say(_ultimo_detalle or "No hay nada que ampliar.")
+            _say(_ultimo_detalle or "No hay nada que ampliar.", pedida=True)
             return
         if orden:
             _nivel_radio = radio.ajustar_nivel(_nivel_radio, orden)
@@ -2402,7 +2421,7 @@ def _handle_voice(wav_path: str):
         # Para poder diagnosticar reportes de "Victor se demora" sin adivinar:
         # tiempo total desde que terminó de grabar hasta que hay respuesta lista.
         print(f"[Piloto] respuesta lista en {time.monotonic()-_t0:.2f}s")
-        _say(respuesta)
+        _say(respuesta, pedida=True)
 
     finally:
         _voice_lock.release()

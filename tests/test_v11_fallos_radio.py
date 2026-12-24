@@ -484,3 +484,48 @@ def test_vuelta_vencida_no_bloquea_el_rival(recta):
     recta.eng._announce_lap(3, 151_000, 2.7, 4)
     recta.atender()
     assert any("Perez" in x for x in recta.sonado), recta.sonado
+
+
+# ─── 5. «Cállate» no deja las preguntas sin respuesta ────────────────────────
+
+@pytest.mark.parametrize("texto", [
+    "¿cuánto combustible me queda?", "dame detalles", "cuéntame algo", "modo gap", "para los gaps"])
+def test_callado_las_preguntas_se_contestan(recta, pregunta, monkeypatch, texto):
+    monkeypatch.setattr(recta.eng, "_muted", True)
+    monkeypatch.setattr(recta.eng, "_ultimo_detalle", "Quedan veinte litros.")
+    pregunta.di(texto, "")
+    recta.atender()
+    assert len(recta.sonado) >= 1, "la respuesta se descartó"
+
+
+def test_callado_sigue_callando_los_avisos(recta, monkeypatch):
+    monkeypatch.setattr(recta.eng, "_muted", True)
+    recta.eng._say("Gomas bien otra vez.")
+    recta.atender()
+    assert recta.sonado == []
+
+
+def test_respuesta_en_curva_no_vence(recta, pregunta, monkeypatch):
+    recta.curva = True
+    pregunta.di("¿cuánto combustible me queda?", "")
+    recta.vencer()                                     # pasa mucho rato
+    assert len(recta.eng._deferred_msgs) == 1
+    recta.curva = False
+    recta.vencer()
+    recta.atender()
+    assert recta.sonado
+
+
+def test_respuesta_larga_acaba_sonando_aunque_no_haya_recta_suficiente(recta, monkeypatch):
+    reloj = [1_000_000.0]
+    monkeypatch.setattr(recta.eng.time, "time", lambda: reloj[0])
+    monkeypatch.setattr(recta.eng._corner_map, "clear_ahead_m", lambda *a: 10.0)
+    monkeypatch.setattr(recta.eng, "_muted", True)
+    recta.eng._say("Sí, alcanza. Te sobran dos vueltas.", pedida=True)
+    assert recta.eng._deferred_msgs
+    reloj[0] += 30
+    for _ in range(4):
+        recta.eng._drenar_diferidos(reloj[0])
+        recta.atender()
+        reloj[0] += 30
+    assert " ".join(recta.sonado) == "Sí, alcanza. Te sobran dos vueltas."
